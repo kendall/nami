@@ -253,6 +253,9 @@ pub(crate) enum Command {
     /// themselves and apps that are open; nami doesn't change the rest of their file
     #[command(hide = true)]
     OsUpdateCasks,
+    /// Use the update at once (os-update runs it)
+    #[command(hide = true)]
+    OsGoLive,
     /// Undo what nami set up, when it's uninstalled
     ///
     /// Uninstalling (uninstall.sh): the services nami set up stop and go,

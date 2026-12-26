@@ -72,6 +72,14 @@ package update-notify {
 				elif [ "${1:-}" != --check ]; then
 				  rm -f "$d"
 				fi
+				# In use already, but for its kernel: that takes a restart.
+				k=/run/nami-update/kernel
+				if [ "$(readlink /run/booted-system/kernel)" != "$(readlink /run/current-system/kernel)" ]; then
+				  echo "a new kernel is waiting for a restart"
+				  [ "${1:-}" = --check ] || [ "$(cat "$k" 2>/dev/null)" = "$cur" ] || { echo "$cur" > "$k.new" && mv "$k.new" "$k"; }
+				elif [ "${1:-}" != --check ]; then
+				  rm -f "$k"
+				fi
 				# (Out of tries: it couldn't start, and the one before started instead.)
 				if [ "$new" -gt "$cur" ] && ! ls /boot/loader/entries/nami-"$new"+0-*.conf >/dev/null 2>&1; then
 				  echo "version $new is waiting for the next start (running version $cur)"
@@ -118,12 +126,17 @@ package update-notify {
 				  fi ;;
 				esac
 				new=$(cat /run/nami-update/pending 2>/dev/null)
-				case $new in ''|*[!0-9]*) exit 0 ;; esac
-				# (Running it already: `nami apply` switched to it.)
-				[ "$new" -gt "$cur" ] || exit 0
+				case $new in ''|*[!0-9]*) new=0 ;; esac
+				# (Running it already: `nami apply` or the update switched to it. Its kernel may wait.)
+				kernel=
+				if [ "$new" -le "$cur" ]; then
+				  [ "$(cat /run/nami-update/kernel 2>/dev/null)" = "$cur" ] || exit 0
+				  new=$cur kernel=1
+				fi
 				shown || exit 0
 				v=$(cat /run/nami-update/version 2>/dev/null)
 				if [ -n "$v" ] && [ "$ID" = nami ]; then said="$NAME $v is ready."; else said="An update for $NAME is ready."; fi
+				[ -z "$kernel" ] || said="$NAME is up to date. Its new kernel starts after a restart."
 				echo "version $new is ready: telling $(id -un)"
 				a=$(notify-send --app-name="Updates" --icon=system-software-update --hint=string:desktop-entry:nami-software-updates \
 				  --action=default=Open --action=restart=Restart --action=later=Later --wait \
@@ -213,6 +226,7 @@ package update-notify {
 			ConditionUser=!@system
 			[Path]
 			PathModified=/run/nami-update/pending
+			PathModified=/run/nami-update/kernel
 			Unit=nami-update-notify.service
 			[Install]
 			WantedBy=graphical-session.target

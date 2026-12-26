@@ -15,7 +15,9 @@ Open a new terminal to use the `nami` command. Log out and back in once, so that
 
 The installer checks the release against its signed checksums. If a check fails, nothing is installed.
 
-On a computer with a desktop, the installer also adds [the nami app](nami-app.md). `curl -fsSL https://namios.dev/install | sh -s -- --no-app` or `NAMI_NO_APP=1` leaves it out. `sudo nami remove nami-gui` removes the app; `sudo nami install nami-gui` adds it.
+On a computer with a desktop, the installer also adds [the nami app](nami-app.md), which takes about 1.3 GB with the graphics libraries it needs; other graphical apps share them. `curl -fsSL https://namios.dev/install | sh -s -- --no-app` or `NAMI_NO_APP=1` leaves it out. `sudo nami remove nami-gui` removes the app; `sudo nami install nami-gui` adds it.
+
+The commands in this documentation are written with `sudo`. On a computer with `doas`, use `doas`; logged in as root, leave `sudo` out.
 
 nami is alpha software: some features may not work yet. Every change can be undone. `nami report` reports a problem.
 

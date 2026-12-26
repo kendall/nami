@@ -59,7 +59,7 @@ pub fn forget() {
 }
 
 /// Whether the computer has a default route (IPv4 or IPv6): there's a way out.
-fn has_default_route() -> bool {
+pub fn has_default_route() -> bool {
     let v4 = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
     let v6 = std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
     v4.lines().skip(1).any(|l| l.split_whitespace().nth(1) == Some("00000000"))

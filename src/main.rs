@@ -1,6 +1,7 @@
 // Without namiOS's part, what only it uses is dead code.
 #![cfg_attr(not(namios), allow(dead_code))]
 
+mod admin;
 mod agents;
 mod why;
 mod after_apply;
@@ -517,6 +518,10 @@ fn run(cli: Parsed) -> Result<()> {
         Command::Remove { packages, .. } if packages.is_empty() => {
             return Err(errors::coded_hint(errors::Code::InvalidArgs, "which apps? `nami remove <name>`", format!("To uninstall nami itself: {}", cmd::self_uninstall::COMMAND)));
         }
+        Command::OsGoLive => {
+            anyhow::ensure!(profile::is_root() && nami_os::here(), "nami os-go-live is for a namiOS computer's own update, as root");
+            return nami_os::require()?.go_live(&root);
+        }
         Command::OsUpdate { set_up: true } => {
             anyhow::ensure!(profile::is_root(), "nami os-update --set-up is for install.sh, as root");
             return auto_update::set_up_as_file_says(&root);
@@ -623,7 +628,7 @@ fn run(cli: Parsed) -> Result<()> {
         Command::SystemInit { from } => cmd::setup::system_init(&store, &profiles, from)?,
         Command::Doctor { json, .. } => cmd::misc::doctor(&store, &profiles, json)?,
         Command::Gc { old, keep, older_than, now, .. } => cmd::generations::gc(&store, &profiles, old, keep, older_than, now)?,
-        Command::AttachBundleRuntime { .. } | Command::Completions { .. } | Command::Backup { .. } | Command::Sync { .. } | Command::Desktop(_) | Command::Skill { .. } | Command::Mcp | Command::Proposals { .. } | Command::Propose { .. } | Command::Daemon | Command::StoreLock { .. } | Command::Secret { .. } | Command::Config { .. } | Command::Check { .. } | Command::Options { .. } | Command::Show { .. } | Command::Import { .. } | Command::Libraries { .. } | Command::Start { .. } | Command::AddToLauncher { .. } | Command::PackageInfo { .. } | Command::OpenPackage { .. } | Command::FileApps { .. } | Command::Search { .. } | Command::Info { .. } | Command::Versions { .. } | Command::Project { .. } | Command::Hook { .. } | Command::Try { .. } | Command::HookEnv { .. } | Command::Allow { .. } | Command::Up { .. } | Command::Down { .. } | Command::Logs { .. } | Command::Storage { .. } | Command::Keep { .. } | Command::Why { .. } | Command::State { .. } | Command::Adopt { .. } => unreachable!(),
+        Command::AttachBundleRuntime { .. } | Command::Completions { .. } | Command::Backup { .. } | Command::Sync { .. } | Command::Desktop(_) | Command::Skill { .. } | Command::Mcp | Command::Proposals { .. } | Command::Propose { .. } | Command::Daemon | Command::OsGoLive | Command::StoreLock { .. } | Command::Secret { .. } | Command::Config { .. } | Command::Check { .. } | Command::Options { .. } | Command::Show { .. } | Command::Import { .. } | Command::Libraries { .. } | Command::Start { .. } | Command::AddToLauncher { .. } | Command::PackageInfo { .. } | Command::OpenPackage { .. } | Command::FileApps { .. } | Command::Search { .. } | Command::Info { .. } | Command::Versions { .. } | Command::Project { .. } | Command::Hook { .. } | Command::Try { .. } | Command::HookEnv { .. } | Command::Allow { .. } | Command::Up { .. } | Command::Down { .. } | Command::Logs { .. } | Command::Storage { .. } | Command::Keep { .. } | Command::Why { .. } | Command::State { .. } | Command::Adopt { .. } => unreachable!(),
     }
     Ok(())
 }

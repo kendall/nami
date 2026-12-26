@@ -1,6 +1,6 @@
 #!/bin/sh
 # nami installer: curl -fsSL @BASE@/install | sh
-# Downloads the latest release, checks it, and installs it (asks for sudo).
+# Downloads the latest release, checks it, and installs it (asks for sudo or doas).
 # The package catalog comes from @BASE@/menu/@CHANNEL@, signed by one of the
 # keys below; nami refuses a catalog that isn't.
 #
@@ -92,7 +92,13 @@ else fail "The installer needs curl or wget."
 fi
 if [ "$(id -u)" -eq 0 ]; then SUDO=""
 elif command -v sudo >/dev/null 2>&1; then SUDO=sudo
-else fail "Run this as root (there's no sudo)."
+elif command -v doas >/dev/null 2>&1; then SUDO=doas
+else fail "Run this as root (there's no sudo or doas)."
+fi
+# In front of the commands shown at the end: nothing for someone logged in as root.
+as=${SUDO:+$SUDO }
+if [ -z "$SUDO" ]; then
+  if [ -n "${SUDO_USER:-}" ]; then as="sudo "; elif [ -n "${DOAS_USER:-}" ]; then as="doas "; fi
 fi
 # A Mac account that isn't an administrator can't use sudo: macOS's own box asks for an
 # administrator's name and password instead, once, for all of the installing (as nami's
@@ -242,8 +248,8 @@ if [ -n "$mac_admin" ]; then
   V=$(cd /nix/var/nami && pwd -P)
 else
 if [ -n "$SUDO" ]; then
-  say "${Y}→${N} Installing needs your password (sudo):"
-  $SUDO -v || fail "Not installed: sudo didn't work."
+  say "${Y}→${N} Installing needs your password ($SUDO):"
+  if [ "$SUDO" = sudo ]; then sudo -v; else doas true; fi || fail "Not installed: $SUDO didn't work."
 fi
 say "${Y}→${N} Installing nami in /nix"
 echo
@@ -268,7 +274,7 @@ fi
 fi
 if [ -n "$rel_key" ] && [ "$rel_key" != "$cat_key" ]; then
   grep -q "\"$rel_key\"" $V/catalog-keys.json 2>/dev/null ||
-    say "${R}✗${N} nami doesn't trust ${rel_key%%:*}, which its updates are signed with. Add it with: ${B}sudo nami update --from $BASE/menu/$CHANNEL --trust $rel_key${N}"
+    say "${R}✗${N} nami doesn't trust ${rel_key%%:*}, which its updates are signed with. Add it with: ${B}${as}nami update --from $BASE/menu/$CHANNEL --trust $rel_key${N}"
 fi
 echo
 ok "${B}nami $version is installed.${N}"
@@ -302,11 +308,13 @@ elif grep -qE '^[[:space:]]*(-[[:space:]]*["'"'"']?(\./packages/|/etc/nami/packa
 elif [ -z "$app" ] || [ -d /etc/nami/packages/nami-gui ]; then
   gui=skipped
 elif has_desktop; then
-  say "${Y}→${N} Installing nami's app"
+  say "${Y}→${N} Installing nami's app: about 1.3 GB with the graphics libraries it needs (--no-app leaves it out)"
   ( $SUDO "$V/bin/nami" install nami-gui 2>&1 && echo 0 > "$tmp/status" || echo 1 > "$tmp/status" ) | sed "s/^/    ${D}│${N} /"
   if [ "$(cat "$tmp/status")" = 0 ]; then
     gui=installed
     ok "nami's app is in your app menu (${B}nami-gui${N})"
+    # What only installing it needed (a compiler, headers) is as large again.
+    $SUDO "$V/bin/nami" gc >/dev/null 2>&1 || true
   else
     gui=skipped
     say "${R}✗${N} The app didn't install (see above). nami works without it."
@@ -341,14 +349,14 @@ case $system in *-linux)
 esac
 say "  New to nami? ${B}$BASE/docs/nami/first-apps${N}"
 case $gui in
-  installed) say "  ${D}Don't want the app? Remove it with: sudo nami remove nami-gui${N}" ;;
-  skipped) say "  ${D}Want the app? Add it with: sudo nami install nami-gui${N}" ;;
+  installed) say "  ${D}Don't want the app? Remove it with: ${as}nami remove nami-gui${N}" ;;
+  skipped) say "  ${D}Want the app? Add it with: ${as}nami install nami-gui${N}" ;;
   mac-installed) say "  ${D}Don't want the app? Move nami from Applications to the Trash.${N}" ;;
   mac-skipped) say "  ${D}Want the app? Run the installer again without --no-app.${N}" ;;
 esac
 if [ -n "$mac_admin" ]; then
   say "  ${D}Uninstall nami again from nami's app: nami › Uninstall nami… (it asks for an administrator)${N}"
 else
-  say "  ${D}Uninstall nami again with: sudo nami self-uninstall${N}"
+  say "  ${D}Uninstall nami again with: ${as}nami self-uninstall${N}"
 fi
 echo

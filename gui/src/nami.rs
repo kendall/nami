@@ -1754,7 +1754,10 @@ pub fn os_versions() -> (Option<u64>, Option<u64>) {
     let version = |p: &str| std::fs::read_link(p).ok()?.to_str()?.rsplit("system-").next()?.parse().ok();
     let now: Option<u64> = version("/run/current-system");
     let new = std::fs::read_to_string("/run/nami-update/pending").ok().and_then(|t| t.trim().parse().ok());
-    (now, new.filter(|n| now.is_none_or(|c| *n > c)))
+    // In use already, but for its kernel: this version, once it's restarted.
+    let kernel = |system: &str| std::fs::read_link(format!("/run/{system}/kernel")).ok();
+    let old_kernel = kernel("booted-system").zip(kernel("current-system")).is_some_and(|(a, b)| a != b);
+    (now, new.filter(|n| now.is_none_or(|c| *n > c)).or(now.filter(|_| old_kernel)))
 }
 
 /// nami's version as this computer started, and the one that made the version waiting for the

@@ -160,6 +160,7 @@ impl Paint {
     }
 
     pub fn line(self, text: &str) -> String {
+        let text = &*crate::admin::said(text);
         if !self.0 || text.contains('\x1b') {
             return text.to_string();
         }

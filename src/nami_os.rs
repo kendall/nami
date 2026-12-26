@@ -101,6 +101,8 @@ pub trait NamiOs: Sync {
     fn switch(&self, store: &Store, file: &Path, config: &Config, dry_run: bool) -> Result<()>;
     /// After nami itself updates: a new system for the next start, if anything changed.
     fn daily_update(&self, store: &Store) -> Result<()>;
+    /// `nami os-go-live`: the update made last, on the running computer.
+    fn go_live(&self, root: &Path) -> Result<()>;
     /// What namiOS follows at once, such as the time zone.
     fn system_file_changed(&self, before: &str, after: &str);
     fn started_from_stick(&self) -> bool;

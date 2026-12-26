@@ -444,9 +444,9 @@ fn fixes_by_words(reason: &str, message: &str, hint: Option<&str>, args: &[Strin
 }
 
 pub fn shape(code: Code, message: &str, hint: Option<&str>) -> serde_json::Value {
-    let mut inner = serde_json::json!({ "code": code.as_str(), "message": message });
+    let mut inner = serde_json::json!({ "code": code.as_str(), "message": crate::admin::said(message) });
     if let Some(h) = hint {
-        inner["hint"] = serde_json::Value::String(h.to_string());
+        inner["hint"] = serde_json::Value::String(crate::admin::said(h).into_owned());
     }
     serde_json::json!({ "error": inner })
 }

@@ -164,7 +164,13 @@ pub struct Outcome {
 }
 
 pub fn undo_command(computer: bool) -> &'static str {
-    if computer { "sudo nami undo" } else { "nami undo" }
+    use crate::admin::{How, how};
+    match how() {
+        How::Sudo if computer => "sudo nami undo",
+        How::Doas if computer => "doas nami undo",
+        How::RootShell if computer => "nami undo --system",
+        _ => "nami undo",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

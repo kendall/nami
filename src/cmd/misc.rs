@@ -34,7 +34,7 @@ pub(crate) fn migrate_files(root: &std::path::Path, files: Vec<PathBuf>) -> Resu
     }
     let system = crate::config::system_file();
     if !root_runs && system.exists() && !crate::oldnames::in_the_language(&system) {
-        println!("the system's {} is an administrator's to change: sudo nami migrate", system.display());
+        println!("{}", crate::admin::said(&format!("the system's {} is an administrator's to change: sudo nami migrate", system.display())));
     }
     Ok(())
 }

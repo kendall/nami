@@ -413,7 +413,7 @@ pub fn run(root: &Path, arg: &str, flags: Flags) -> Result<()> {
         if Path::new("/etc/NIXOS").exists() && !crate::nami_os::here() {
             eprintln!("leaving out {}: on NixOS, the computer's side stays with your NixOS configuration", shown(&system));
         } else if !root_user && !crate::profile::is_admin() {
-            eprintln!("leaving out {}: it's system.nami, for an admin (sudo nami apply {arg})", shown(&system));
+            eprintln!("{}", crate::admin::said(&format!("leaving out {}: it's system.nami, for an admin: sudo nami apply {arg}", shown(&system))));
         } else {
             eprintln!("the computer: {}", system.display());
             nami(&["system-use", "--from", &system.parent().unwrap().display().to_string()])?;
