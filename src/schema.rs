@@ -295,6 +295,7 @@ fn value_type(kind: &str, k: &str) -> Map<String, Value> {
                 "password": { "type": "string", "description": "A password hash ($6$..., from mkpasswd); without one, nami usb asks." },
                 "groups": { "anyOf": [{ "type": "string" }, strings()], "description": "More groups they're in (docker)." },
                 "ssh-key": { "anyOf": [{ "type": "string" }, strings()], "description": "The key they log in with over SSH from another computer: the line of their .pub file (the ssh-server package lets them in)." },
+                "login-shell": { "enum": crate::home::LOGIN_SHELLS, "description": "The shell their terminals and SSH logins open (default: bash). Its package goes under packages." },
                 "child": { "type": "boolean", "description": "A child: no sudo, no apps of their own, and the limits hours and without (parental controls)." },
                 "hours": { "type": "string", "pattern": "^[0-2][0-9]:[0-5][0-9]-[0-2][0-9]:[0-5][0-9]$", "description": "A child's hours, 07:00-20:00: they log in only then, and their session ends at the end." },
                 "without": { "type": "array", "items": { "type": "string" }, "description": "Apps a child can't use: off their menu, and their desktop won't start them." },

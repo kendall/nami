@@ -490,7 +490,7 @@ fn run(cli: Parsed) -> Result<()> {
             anyhow::ensure!(!plan && !try_plan && plan_hash.is_none(), "--plan, --try and --plan-hash take a nami file, not a config repo: apply the repo once, then plan its file");
             return machine::run(&root, f.to_str().unwrap(), machine::Flags { locked, upgrade, dry_run });
         }
-        Command::Import { path, to, file, dry_run, json, out, user, repo, recipes, home, only } => return cmd::misc::import(&root, path, to, file, dry_run, json, out, user, repo, recipes, home, only),
+        Command::Import { path, to, file, dry_run, json, out, user, host, repo, recipes, home, only } => return cmd::misc::import(&root, path, to, file, dry_run, json, out, user, host, repo, recipes, home, only),
         Command::Libraries { program, add, after_failure } => std::process::exit(other_linux::libraries(&root, &program, add, after_failure)?),
         Command::AttachBundleRuntime { nami, runtime, net, arm, arm_net } => return bundle::attach_runtime(&nami, &runtime, net.as_deref(), arm.as_deref(), arm_net.as_deref()),
         Command::Bundle { show_signing_key: true, .. } => return bundle_publish::show_key(),

@@ -237,7 +237,9 @@ fi
 
 # The daemon lets users install into their own profiles without sudo.
 # (tray's daemon goes: nami's takes its place.)
-if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
+# (WSL with systemd turned off: its units are made and enabled all the same, for when it's on.)
+running=""; [ ! -d /run/systemd/system ] || running=1
+if command -v systemctl >/dev/null && { [ -n "$running" ] || grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; }; then
   if [ -e /etc/systemd/system/tray-daemon.service ]; then
     systemctl disable --now tray-daemon.service 2>/dev/null || true
     rm -f /etc/systemd/system/tray-daemon.service
@@ -273,12 +275,14 @@ ExecStop=$V/bin/nami store-lock --off
 [Install]
 WantedBy=sysinit.target
 EOF
-    systemctl daemon-reload && systemctl enable --now nami-store.service
+    [ -z "$running" ] || systemctl daemon-reload
+    systemctl enable ${running:+--now} nami-store.service
   fi
-  systemctl daemon-reload && systemctl enable nami-daemon.service
+  [ -z "$running" ] || systemctl daemon-reload
+  systemctl enable nami-daemon.service
   # Run by setup.sh (a release's install, `nami self-update`): it restarts the
   # daemon itself, last, once everything is in place. Run by itself: now.
-  if [ -z "${NAMI_SETUP_RESTARTS:-}" ]; then
+  if [ -n "$running" ] && [ -z "${NAMI_SETUP_RESTARTS:-}" ]; then
     systemctl restart nami-daemon.service
   fi
 elif [ -d /etc/init.d ] && command -v openrc-run >/dev/null; then  # Alpine, Gentoo

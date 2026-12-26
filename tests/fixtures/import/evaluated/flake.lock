@@ -1,0 +1,17 @@
+{
+  "nodes": {
+    "root": { "inputs": { "secrets": "secrets" } },
+    "secrets": {
+      "locked": {
+        "lastModified": 1700000000,
+        "narHash": "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+        "rev": "0123456789abcdef0123456789abcdef01234567",
+        "type": "git",
+        "url": "ssh://git@example.invalid/ada/secrets"
+      },
+      "original": { "type": "git", "url": "ssh://git@example.invalid/ada/secrets" }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

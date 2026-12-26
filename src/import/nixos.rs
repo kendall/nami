@@ -10,6 +10,9 @@ pub const SYSCTL: &str = "/etc/sysctl.d/60-nami.conf";
 pub const MODULES_LOAD: &str = "/etc/modules-load.d/60-nami.conf";
 pub const MODPROBE: &str = "/etc/modprobe.d/60-nami.conf";
 pub const TMPFILES: &str = "/etc/tmpfiles.d/60-nami.conf";
+pub const SSH_CONFIG: &str = "/etc/ssh/ssh_config.d/60-nami.conf";
+pub const SSH_KNOWN_HOSTS: &str = "/etc/ssh/ssh_known_hosts";
+pub const SYSUSERS: &str = "/etc/sysusers.d/60-nami.conf";
 pub const UDEV_RULES: &str = "/etc/udev/rules.d/99-nami.rules";
 pub const ENVIRONMENT_D: &str = "/etc/environment.d/61-nami-env.conf"; // 60-nami.conf is the installer's
 pub const PROFILE_D: &str = "/etc/profile.d/nami-env.sh";
@@ -104,6 +107,36 @@ impl Reader {
                 }
                 _ => self.found.skip(what, "refers to values only Nix knows"),
             },
+            ("ssh", "extraConfig") => match v {
+                Val::Str(text, true) => {
+                    self.found.etc_files.entry(SSH_CONFIG.into()).or_insert(Value::String(text.clone()));
+                    self.found.warn(format!("{SSH_CONFIG}: ssh reads it only if /etc/ssh/ssh_config has `Include /etc/ssh/ssh_config.d/*.conf` (Debian, Ubuntu, Fedora, Arch and macOS have it)"));
+                }
+                _ => self.found.skip(what, "refers to values only Nix knows"),
+            },
+            ("ssh", "knownHosts") => {
+                let mut lines = String::new();
+                for (host, t) in self.attrs(v) {
+                    let h = self.force(&t);
+                    let get = |r: &Self, k: &str| r.ev.select(&h, k).filter(|v| !matches!(v, Val::Null));
+                    let key = match (get(self, "publicKey"), get(self, "publicKeyFile")) {
+                        (Some(Val::Str(k, true)), _) => Some(k),
+                        (_, Some(Val::Path(p))) => std::fs::read_to_string(p).ok(),
+                        _ => None,
+                    };
+                    let names = get(self, "hostNames").and_then(|n| self.strs(&n)).unwrap_or_else(|| vec![host.clone()]);
+                    let more = get(self, "extraHostNames").and_then(|n| self.strs(&n)).unwrap_or_default();
+                    let Some(key) = key else {
+                        self.found.skip(format!("{what}.{host}"), "its public key isn't readable");
+                        continue;
+                    };
+                    let ca = if matches!(get(self, "certAuthority"), Some(Val::Bool(true))) { "@cert-authority " } else { "" };
+                    lines += &format!("{ca}{} {}\n", [names, more].concat().join(","), key.trim());
+                }
+                if !lines.is_empty() {
+                    self.found.etc_files.entry(SSH_KNOWN_HOSTS.into()).or_insert(Value::String(lines));
+                }
+            }
             ("zsh" | "bash" | "fish", _) => self.found.skip(what, format!("{name} set up for every user: put it in each person's user.nami, under shell.{name}")),
             _ => return false,
         }
@@ -131,8 +164,13 @@ impl Reader {
         }
     }
 
-    /// NixOS settings for the OS itself (timezone, hostname, locale, keymap): the distro keeps
-    /// them, so the command that sets each once is listed. False: nothing to say.
+    /// A key of system.nami for the computer itself, which another distribution sets its own way.
+    fn os_key(&mut self, key: &str, value: String, elsewhere: &str) {
+        self.found.elsewhere.push((key.into(), format!("{elsewhere} {value}")));
+        self.found.top.push((vec![key.into()], Value::String(value)));
+    }
+
+    /// NixOS settings for the OS itself (timezone, hostname, locale, keymap). False: nothing to say.
     pub(super) fn nixos_os(&mut self, k: &str, v: &Val) -> bool {
         let get = |r: &Self, path: &[&str]| {
             let mut cur = v.clone();
@@ -141,30 +179,43 @@ impl Reader {
             }
             Some(cur)
         };
-        let text = |r: &Self, path: &[&str]| get(r, path).and_then(|v| v.str().map(String::from));
-        let mut said = false;
+        let text = |r: &Self, path: &[&str]| get(r, path).and_then(|v| v.str().map(String::from)).filter(|s| !s.is_empty());
+        let before = self.found.top.len();
+        match k {
+            "time" => {
+                if let Some(tz) = text(self, &["timeZone"]) {
+                    self.os_key("timezone", tz, "sudo timedatectl set-timezone");
+                }
+            }
+            "networking" => {
+                if let Some(h) = text(self, &["hostName"]) {
+                    self.os_key("hostname", h, "sudo hostnamectl set-hostname");
+                }
+            }
+            "i18n" => {
+                if let Some(l) = text(self, &["defaultLocale"]) {
+                    self.os_key("language", l, "sudo localectl set-locale");
+                }
+            }
+            _ => {}
+        }
+        let mut said = self.found.top.len() > before;
         let mut hint = |r: &mut Self, what: &str, why: String| {
             r.found.skip(what, why);
             said = true;
         };
         match k {
             "time" => {
-                if let Some(tz) = text(self, &["timeZone"]) {
-                    hint(self, "time.timeZone", format!("the distro's: set it once with `sudo timedatectl set-timezone {tz}`"));
-                }
                 if matches!(get(self, &["hardwareClockInLocalTime"]), Some(Val::Bool(true))) {
                     hint(self, "time.hardwareClockInLocalTime", "the distro's: `sudo timedatectl set-local-rtc 1`".into());
                 }
             }
             "networking" => {
-                if let Some(h) = text(self, &["hostName"]) {
-                    hint(self, "networking.hostName", format!("the distro's: set it once with `sudo hostnamectl set-hostname {h}`"));
-                }
                 if let Some(hosts) = text(self, &["extraHosts"]) {
                     hint(self, "networking.extraHosts", format!("/etc/hosts is the distro's: add these lines to it: {}", hosts.trim().replace('\n', "; ")));
                 }
-                if get(self, &["firewall"]).is_some() {
-                    hint(self, "networking.firewall", "nami doesn't manage the firewall: use the distro's (ufw, firewalld)".into());
+                if let Some(f) = get(self, &["firewall"]) {
+                    self.firewall(&f);
                 }
                 let rest: Vec<String> = self.attrs(v).into_iter().map(|(k, _)| k).filter(|k| !["hostName", "extraHosts", "firewall", "hostId"].contains(&k.as_str())).collect();
                 if !rest.is_empty() {
@@ -172,14 +223,14 @@ impl Reader {
                 }
             }
             "i18n" => {
-                let mut vars: Vec<String> = text(self, &["defaultLocale"]).map(|l| vec![format!("LANG={l}")]).unwrap_or_default();
+                let mut vars: Vec<String> = Vec::new();
                 for (lc, t) in get(self, &["extraLocaleSettings"]).map(|e| self.attrs(&e)).unwrap_or_default() {
                     if let Some(l) = self.force(&t).str() {
                         vars.push(format!("{lc}={l}"));
                     }
                 }
                 if !vars.is_empty() {
-                    hint(self, "i18n", format!("the distro's: set it once with `sudo localectl set-locale {}` (the locales have to be generated: locale-gen on Debian and Arch)", vars.join(" ")));
+                    hint(self, "i18n.extraLocaleSettings", format!("the distro's: set it once with `sudo localectl set-locale {}` (the locales have to be generated: locale-gen on Debian and Arch)", vars.join(" ")));
                 }
                 if get(self, &["inputMethod"]).is_some() {
                     hint(self, "i18n.inputMethod", "the distro's input method framework (ibus, fcitx5): install and pick it in its settings".into());
@@ -195,12 +246,59 @@ impl Reader {
         said
     }
 
+    /// Its open ports, as nami's `firewall` package has them on namiOS and ufw elsewhere.
+    fn firewall(&mut self, v: &Val) {
+        let mut ports: Vec<String> = Vec::new();
+        let mut rest: Vec<String> = Vec::new();
+        for (k, t) in self.attrs(v) {
+            let fv = self.force(&t);
+            let proto = if k.contains("TCP") { "tcp" } else { "udp" };
+            match k.as_str() {
+                "allowedTCPPorts" | "allowedUDPPorts" => ports.extend(self.ev.list(&fv).iter().filter_map(|p| match p {
+                    Val::Int(n) => Some(format!("{proto} {n}")),
+                    _ => None,
+                })),
+                "allowedTCPPortRanges" | "allowedUDPPortRanges" => {
+                    for r in self.ev.list(&fv) {
+                        if let (Some(Val::Int(a)), Some(Val::Int(b))) = (self.ev.select(&r, "from"), self.ev.select(&r, "to")) {
+                            ports.push(format!("{proto} {a}-{b}"));
+                        }
+                    }
+                }
+                "enable" => {
+                    if matches!(fv, Val::Bool(false)) {
+                        return;
+                    }
+                }
+                _ => rest.push(k),
+            }
+        }
+        if !ports.is_empty() {
+            ports.dedup();
+            let ufw: Vec<String> = ports.iter().filter_map(|p| p.split_once(' ')).map(|(proto, p)| format!("sudo ufw allow {}/{proto}", p.replace('-', ":"))).collect();
+            let conf: Vec<String> = ports.iter().map(|p| format!("\"{p}\"")).collect();
+            self.found.skip("networking.firewall", format!("open ports: on namiOS, `NixOS [{}]` under `allow` in /etc/firewall/firewall.conf; elsewhere `{}`", conf.join(" "), ufw.join(" && ")));
+        }
+        if !rest.is_empty() {
+            self.found.skip("networking.firewall", format!("{}: the distribution's firewall has its own rules", rest.join(", ")));
+        }
+    }
+
     pub(super) fn xkb_hint(&mut self, xserver: &Val) {
         let Some(xkb) = self.ev.select(xserver, "xkb") else { return };
         let Some(layout) = self.ev.select(&xkb, "layout").and_then(|l| l.str().map(String::from)) else { return };
         let variant = self.ev.select(&xkb, "variant").and_then(|l| l.str().map(String::from)).unwrap_or_default();
-        let cmd = if variant.is_empty() { format!("sudo localectl set-x11-keymap {layout}") } else { format!("sudo localectl set-x11-keymap {layout} \"\" {variant}") };
-        self.found.skip("services.xserver.xkb", format!("the keyboard layout is the distro's: `{cmd}`"));
+        // `us,dk` with `intl,`: a variant for each layout.
+        let variants: Vec<&str> = variant.split(',').collect();
+        let keyboard: Vec<String> = layout.split(',').enumerate().map(|(i, l)| match variants.get(i).filter(|v| !v.is_empty()) {
+            Some(v) => format!("{}({v})", l.trim()),
+            None => l.trim().to_string(),
+        }).collect();
+        self.found.top.push((vec!["keyboard".into()], Value::String(keyboard.join(","))));
+        self.found.elsewhere.push(("keyboard".into(), format!("sudo localectl set-x11-keymap {layout}{}", if variant.is_empty() { String::new() } else { format!(" \"\" {variant}") })));
+        if let Some(o) = self.ev.select(&xkb, "options").and_then(|o| o.str().map(String::from)).filter(|o| !o.is_empty()) {
+            self.found.skip("services.xserver.xkb.options", format!("{o}: set it in the desktop's keyboard settings"));
+        }
     }
 
     /// The user units a `programs.<name>` module starts for everyone, as your own.
@@ -279,6 +377,28 @@ impl Reader {
         }
     }
 
+    /// `systemd.tmpfiles.settings`, group -> path -> type -> fields, as tmpfiles.d's lines.
+    pub(super) fn tmpfiles_settings(&self, v: &Val) -> Option<Vec<String>> {
+        let mut lines = Vec::new();
+        for (_, t) in self.attrs(v) {
+            for (path, t) in self.attrs(&self.force(&t)) {
+                for (ty, t) in self.attrs(&self.force(&t)) {
+                    let e = self.force(&t);
+                    let field = |f: &str| match self.ev.select(&e, f) {
+                        Some(Val::Str(s, true)) if !s.is_empty() => Some(s),
+                        Some(Val::Int(n)) => Some(n.to_string()),
+                        Some(Val::Null) | None => Some("-".into()),
+                        Some(Val::Str(s, _)) if s.is_empty() => Some("-".into()),
+                        _ => None,
+                    };
+                    let fields: Vec<String> = ["mode", "user", "group", "age", "argument"].iter().map(|f| field(f)).collect::<Option<_>>()?;
+                    lines.push(format!("{ty} {path} {}", fields.join(" ")).trim_end_matches(" -").to_string());
+                }
+            }
+        }
+        Some(lines)
+    }
+
     pub(super) fn tmpfiles(&mut self, v: &Val) {
         let mut lines: Vec<String> = Vec::new();
         for (k, t) in self.attrs(v) {
@@ -288,27 +408,10 @@ impl Reader {
                     Some(r) => lines.extend(r),
                     None => self.found.skip("systemd.tmpfiles.rules", "refers to values only Nix knows"),
                 },
-                "settings" => {
-                    for (group, t) in self.attrs(&tv) {
-                        for (path, t) in self.attrs(&self.force(&t)) {
-                            for (ty, t) in self.attrs(&self.force(&t)) {
-                                let e = self.force(&t);
-                                let field = |r: &Self, f: &str| match r.ev.select(&e, f) {
-                                    Some(Val::Str(s, true)) if !s.is_empty() => Some(s),
-                                    Some(Val::Int(n)) => Some(n.to_string()),
-                                    Some(Val::Null) | None => Some("-".into()),
-                                    Some(Val::Str(..)) => Some("-".into()),
-                                    _ => None,
-                                };
-                                let fields: Option<Vec<String>> = ["mode", "user", "group", "age", "argument"].iter().map(|f| field(self, f)).collect();
-                                match fields {
-                                    Some(f) => lines.push(format!("{ty} {path} {}", f.join(" ")).trim_end_matches(" -").to_string()),
-                                    None => self.found.skip(format!("systemd.tmpfiles.settings.{group}.\"{path}\""), "refers to values only Nix knows"),
-                                }
-                            }
-                        }
-                    }
-                }
+                "settings" => match self.tmpfiles_settings(&tv) {
+                    Some(l) => lines.extend(l),
+                    None => self.found.skip("systemd.tmpfiles.settings", "refers to values only Nix knows"),
+                },
                 "packages" => self.found.skip("systemd.tmpfiles.packages", "tmpfiles.d rules from packages: copy the ones you need into a `files` entry under /etc/tmpfiles.d"),
                 _ => self.found.skip(format!("systemd.tmpfiles.{k}"), "no nami equivalent"),
             }
@@ -330,7 +433,7 @@ impl Reader {
                 ("packages", _) => {
                     for item in self.ev.list(&v) {
                         if let Val::Pkg(p) = &item {
-                            self.found.warn(format!("services.udev.packages: {p} is installed, but udev only reads rules from /etc and /usr: copy its lib/udev/rules.d files into a `files` entry under /etc/udev/rules.d"));
+                            self.found.note(p, "installed for its udev rules, but udev only reads those in /etc and /usr: copy its lib/udev/rules.d files into `files`, under /etc/udev/rules.d");
                         }
                         self.package(item, "services.udev.packages", false);
                     }

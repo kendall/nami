@@ -380,7 +380,7 @@ user ada {
     Option_ {
         key: "services (package, changed)",
         kind: "name { enable, package, environment, after, restart, user }",
-        summary: "A package's unit with changes (written as a drop-in). `package` when the unit isn't named after its package; `enable false` installs it without starting it.",
+        summary: "A package's unit with changes (written as a drop-in). `package` when the unit isn't named after its package; `enable false` installs it without starting it. Named whole (`ssh.service`), it can be a unit of the distribution: the changes are a drop-in, and nami never starts or stops it.",
         example: r#"system {
 	services {
 		tailscaled {
@@ -444,8 +444,8 @@ user ada {
     },
     Option_ {
         key: "services (systemd keys)",
-        kind: "name { systemd { Unit, Service, Install or Timer { Key value } } }",
-        summary: "Any other systemd setting, written word for word into the unit (or a package unit's drop-in); a list for a key that repeats. Your own User= or Restart= replaces nami's default; Install's WantedBy replaces the default target.",
+        kind: "name { systemd { Unit, Service, Install, Timer or Socket { Key value } } }",
+        summary: "Any other systemd setting, written word for word into the unit (or a package unit's drop-in); a list for a key that repeats. Your own User= or Restart= replaces nami's default; Install's WantedBy replaces the default target. A Timer with a time (OnBootSec, OnUnitActiveSec) starts the service without `at`. A Socket (ListenStream) makes <name>.socket, which starts the service at its first connection.",
         example: r#"system {
 	services {
 		backup {
@@ -732,8 +732,8 @@ system laptop {
     },
     Option_ {
         key: "users",
-        kind: "name { admin, name, password, groups, ssh-key, child, hours, exclude }",
-        summary: "Who can log in. Made from a config repo (`nami usb github:you/nami-config`, or a clone of it), the first admin gets the repo's user.nami at their first login, as `nami apply <repo>` gives it; anyone else runs that with their own repo. Without `password` (a hash from `mkpasswd`), `nami usb` asks for one. `groups` are more groups they're in, as `usermod -aG` would put them (`docker`: docker without sudo). `ssh-key` is the key they log in with from another computer, the line of their .pub file, or a list of them (the `ssh-server` package lets them in). With no users, `nami usb` asks for one (an admin). `child true` is a child (parental controls, the parental-controls package that graphical-base lists): no sudo, and no apps of their own (the computer's are theirs, an admin chooses them); `hours` is when they may use the computer (they log in only then, and their session ends when the hours do), `exclude` the apps they can't use (off their menu).",
+        kind: "name { admin, name, password, groups, ssh-key, login-shell, child, hours, exclude }",
+        summary: "Who can log in. Made from a config repo (`nami usb github:you/nami-config`, or a clone of it), the first admin gets the repo's user.nami at their first login, as `nami apply <repo>` gives it; anyone else runs that with their own repo. Without `password` (a hash from `mkpasswd`), `nami usb` asks for one. `groups` are more groups they're in, as `usermod -aG` would put them (`docker`: docker without sudo). `ssh-key` is the key they log in with from another computer, the line of their .pub file, or a list of them (the `ssh-server` package lets them in). `login-shell` is the shell their terminals and SSH logins open, `zsh` or `fish` (default: bash); its package goes under `packages`. With no users, `nami usb` asks for one (an admin). `child true` is a child (parental controls, the parental-controls package that graphical-base lists): no sudo, and no apps of their own (the computer's are theirs, an admin chooses them); `hours` is when they may use the computer (they log in only then, and their session ends when the hours do), `exclude` the apps they can't use (off their menu).",
         example: r#"system {
 	users {
 		ada {

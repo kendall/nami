@@ -144,7 +144,7 @@ A file contains one block, or any number of [tests](#tests).
 |---|---|
 | `timezone`, `language`, `keyboard` | Locale settings. The block name is the hostname: `system laptop`. |
 | `desktop`, `login-screen`, `kernel` | The selected provider of each: a package with a matching `provides`. |
-| `users` | Accounts. Fields: `admin`, `name`, `groups`, `exclude` and `ssh-key` (a public key line). |
+| `users` | Accounts. Fields: `admin`, `name`, `groups`, `exclude`, `ssh-key` (a public key line) and `login-shell` (`zsh` or `fish`). |
 | `settings` | GSettings (dconf) values. |
 | `updates`, `cleanup`, `history`, `caches`, `unfree` | Update policy, garbage collection, kept versions, binary caches and unfree packages. |
 

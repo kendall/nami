@@ -860,6 +860,9 @@ pub fn plist(job: &Job, source: &str, service: &str) -> String {
 /// Your own service (`run:` or `script:`) as a job: the unit Linux gets, read for launchd.
 /// `exec` is its command made absolute, or services::script_exec's line.
 pub fn custom_job(s: &Service, exec: &str, source: &str, ctx: &Ctx) -> Result<Job, String> {
+    if s.has_socket() {
+        return Err("a socket starts it (systemd { Socket }), and launchd can't take over systemd's sockets".into());
+    }
     let unit = services::custom_unit(s, exec, ctx.user_units, source);
     let timer = services::timer_unit(s, source);
     translate(&format!("{}.service", s.name), &s.name, &[&unit], timer.as_deref(), ctx)
@@ -954,7 +957,7 @@ pub fn build(store: &Store, services_list: &[Service], packages: &[Entry], user_
             own.push(file);
         }
         anyhow::ensure!(!units.iter().any(|u: &Unit| u.name == job.label), "services.{}: {} is made twice", s.name, job.label);
-        units.push(Unit { name: job.label.clone(), service: s.name.clone(), files: own, hash: String::new(), enable: s.enable, install: Vec::new(), restart_on: s.restart_on.clone(), mac: Some(job.prepare()) });
+        units.push(Unit { name: job.label.clone(), service: s.name.clone(), files: own, hash: String::new(), enable: s.enable, install: Vec::new(), restart_on: s.restart_on.clone(), mac: Some(job.prepare()), adds: false });
     }
     Ok(Built { state: services::store_units(store, files, units, user_units)?, left_out, first })
 }

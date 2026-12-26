@@ -143,6 +143,70 @@ system {
 
 A run missed while the computer was off starts at the next boot. `systemd` can set anything except `ExecStart`.
 
+A schedule relative to startup goes in the `Timer` section, without `at`:
+
+```nami file="/etc/nami/system.nami"
+system {
+	services {
+		refresh {
+			run "refresh-index"
+			systemd {
+				Timer {
+					OnBootSec "5min"
+					OnUnitActiveSec "1h"
+				}
+			}
+		}
+	}
+}
+```
+
+### Socket activation
+
+A `Socket` section generates `<name>.socket`. The socket starts at boot, the service at the first connection:
+
+```nami file="/etc/nami/system.nami"
+system {
+	services {
+		myapp {
+			run "myapp-server"
+			systemd {
+				Socket {
+					ListenStream "8080"
+				}
+			}
+		}
+	}
+}
+```
+
+With `WantedBy` in the `Install` section, the service also starts at boot. `Accept yes` (one process per connection) and macOS are not supported.
+
+### Change a unit of the distribution
+
+A service named with its unit type, `ssh.service`, changes a unit nami did not install. nami writes a drop-in, `/etc/systemd/system/ssh.service.d/50-nami.conf`:
+
+```nami file="/etc/nami/system.nami"
+system {
+	services {
+		ssh.service {
+			restart "always"
+			systemd {
+				Service {
+					MemoryMax "512M"
+				}
+			}
+		}
+	}
+}
+```
+
+| | |
+|---|---|
+| Applied | The unit is restarted if it is running. nami does not start, stop, enable or disable it. |
+| Removed from the file | The drop-in is deleted and the unit restarted if it is running. |
+| `ExecStart` in `Service` | Replaces the unit's command |
+
 ### Dry run
 
 `--dry-run` lists the units nami would write, start and restart, without changing anything:

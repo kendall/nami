@@ -1,6 +1,6 @@
 ---
 title: "Install nami"
-description: "Installation, updates and removal of nami on Linux and macOS."
+description: "Installation, updates and removal of nami on Linux, macOS and Windows (WSL 2)."
 ---
 
 ## Install nami
@@ -33,6 +33,34 @@ Limits on ARM:
 - The offline installer and the .deb and .rpm downloads are x86_64 only.
 - A Raspberry Pi requires a 64-bit system, such as Raspberry Pi OS (64-bit) or Ubuntu for Raspberry Pi.
 - Asahi Linux on Apple silicon uses 16 KB memory pages. Some programs from nixpkgs are built for 4 KB pages and do not start there. When the page size is not 4 KB, the installer prints a warning and leaves out the nami app; `sudo nami install nami-gui` adds it. nami is not tested on Asahi Linux.
+
+## Install on Windows (WSL 2)
+
+nami runs in a distribution of the [Windows Subsystem for Linux](https://learn.microsoft.com/windows/wsl/), version 2. In PowerShell:
+
+```powershell
+wsl --install -d Ubuntu
+```
+
+Then, in the distribution's terminal:
+
+```sh
+curl -fsSL https://namios.dev/install | sh
+```
+
+| Feature | In WSL 2 |
+|---|---|
+| Packages, projects, dotfiles, undo | Supported |
+| Services | Supported. Requires systemd, the default in current WSL distributions. |
+| Graphical apps | Shown as windows in Windows by WSLg |
+| nami app | Not installed by default. `sudo nami install nami-gui` adds it. |
+| Windows programs | Not managed |
+
+- Without systemd, only root can install. Add `systemd=true` under `[boot]` in `/etc/wsl.conf`, then run `wsl --shutdown` in PowerShell.
+- Projects on a Windows drive (`/mnt/c`) work. File access there is slower than in the Linux home folder.
+- WSL 1 is not supported.
+
+Tested with Ubuntu 24.04 and Debian on Windows Server 2025.
 
 ## Install on a Mac
 
@@ -416,6 +444,7 @@ sudo nami undo      # the computer's last change
 |---|---|
 | Tested distributions | Ubuntu, Debian, Fedora, Arch, openSUSE, Alpine and Void. nami also runs on NixOS. |
 | macOS | 14 (Sonoma) or newer |
+| Windows | [WSL 2](#install-on-windows-wsl-2) |
 | Processor | x86_64 or ARM (aarch64) |
 | Programs | `curl` or `wget`, and `sudo` once |
 | Services in nami files | systemd. On Alpine and Void, apps and files work. |
@@ -492,15 +521,28 @@ nami import ~/.config/home-manager/home.nix
 nami import .                                    # a flake's dev shell or shell.nix → project.nami
 sudo nami import /etc/nixos/configuration.nix    # NixOS → /etc/nami/system.nami
 nami import ~/dotfiles --to user --dry-run       # show what it would write
+sudo nami import ~/dotfiles --host laptop --to system        # one computer of a flake with several
+nami import ~/dotfiles --host laptop --user ada --to user    # a person's home-manager settings
 ```
+
+A flake is evaluated with Nix, so its layout does not matter: flake-parts, helper functions, modules of your own, home-manager on its own or inside NixOS and nix-darwin. If Nix is not installed, nami downloads it into its cache for the import. `--host` is a name in `nixosConfigurations`, `darwinConfigurations` or `homeConfigurations`. Without it, nami uses the one named after this computer, and lists the names if there is none.
+
+- **Errors.** A setting that does not evaluate is listed with Nix's error, and the rest is imported.
+- **Private inputs.** An input that cannot be fetched is listed, with the settings that need it. Inputs over SSH use your SSH agent.
+- **Time.** An import takes at most 15 minutes, and lists what it did not reach. `NAMI_IMPORT_NIX_TIMEOUT` sets the limit in seconds.
 
 When a program's package defines where its settings file is, its module's options are written to that file, in its own format, in `home/` next to user.nami ([Dotfiles and program settings](program-settings.md#import-home-manager-settings)). `lib.getExe pkgs.gopls` becomes the program's name, `gopls`, never a store path that changes with each update. A dotfiles repo without Nix, or a GNU Stow folder, is imported as files: `nami import ~/dotfiles` copies them into `home/` and links them.
 
-Import merges into the file and applies nothing; run `nami apply` next. Settings with no nami equivalent, such as overlays or the bootloader, are listed at the end of the file. When leaving home-manager, remove it and switch first, so that its links in the home folder are removed.
+Services from NixOS modules are imported as the unit, accounts, folders and configuration files the module makes of its settings. A service is imported only if nami can reproduce all of it; the list gives the reason otherwise. Scripts made with `writeShellApplication` and nixpkgs packages with patches added become [package folders](packages.md) in `packages/`, next to the nami file. Homebrew casks, formulae and App Store apps from nix-darwin are imported from `cask`, `formula` and `appstore`.
+
+Secrets from sops-nix and agenix are listed with their file, their place and what reads them. nami does not decrypt them. To move one, add its value as a [secret](secrets.md) and run `nami secret seal`.
+
+Import merges into the file and applies nothing; run `nami apply` next. Settings with no nami equivalent, such as the bootloader, are listed at the end of the file. When leaving home-manager, remove it and switch first, so that its links in the home folder are removed.
 
 | Nix | nami |
 |---|---|
-| `configuration.nix`, home-manager | `system.nami`, user.nami |
+| `configuration.nix`, nix-darwin | `system.nami` |
+| home-manager | `user.nami` |
 | a flake's dev shell, `flake.lock` | `project.nami`, `nami.lock` |
 | `nixos-rebuild switch`, `home-manager switch` | `nami apply` |
 | `nix develop`, direnv's `use flake` | `nami shell`, `nami hook` |

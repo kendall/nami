@@ -188,10 +188,10 @@ pub(crate) enum Command {
     },
     /// Turn a Nix setup or old computer into nami files
     ///
-    /// Turn a Nix setup into nami files (a flake's dev shell into the project's project.nami, home-manager into your user.nami, a NixOS configuration into system.nami), or an old computer into a config repo (`nami import /` on Ubuntu or Debian, or Windows' disk)
+    /// Turn a Nix setup into nami files (a flake's dev shell into the project's project.nami, home-manager into your user.nami, a NixOS or nix-darwin configuration into system.nami), or an old computer into a config repo (`nami import /` on Ubuntu or Debian, or Windows' disk)
     ///
-    /// Read without Nix (when Nix is installed, `nix eval` fills in what the
-    /// reader can't). Merges into the target, keeping what's there; what has
+    /// A flake's configuration is evaluated with Nix (nami fetches one if
+    /// there's none here); a file by itself is read without. Merges into the target, keeping what's there; what has
     /// no nami equivalent is listed, and noted at the end of the file.
     /// Applies nothing: run `nami apply` (or `nami shell`) next.
     ///
@@ -205,9 +205,12 @@ pub(crate) enum Command {
         /// A computer: the config repo to write (default ~/nami-config); run again, it merges
         #[arg(long)]
         out: Option<PathBuf>,
-        /// A computer: whose settings, when several people use it
+        /// A computer, or a flake: whose settings, when several people use it
         #[arg(long)]
         user: Option<String>,
+        /// A flake with several configurations: which (its name in nixosConfigurations, darwinConfigurations or homeConfigurations)
+        #[arg(long)]
+        host: Option<String>,
         /// A computer: the repo's address once pushed (github:you/nami-config), for your first login
         #[arg(long)]
         repo: Option<String>,

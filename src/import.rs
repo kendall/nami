@@ -1,16 +1,18 @@
 //! `nami import`: a Nix setup as nami files. A flake's dev shell becomes
-//! project.nami, a home-manager configuration user.nami, a NixOS
-//! configuration system.nami.
+//! project.nami, a home-manager configuration user.nami, a NixOS or
+//! nix-darwin configuration system.nami.
 //!
-//! Services come over only where nixpkgs' package ships the unit, or the
-//! unit is one command: nami runs a package's unit, while a NixOS module
-//! writes its own from settings. Read without Nix (nix/expr.rs); `nix eval`
-//! fills gaps when Nix is there. Nothing is dropped silently: what has no
+//! A flake's configuration is evaluated by Nix and asked for a piece at a
+//! time (evaluated.rs, session.rs, eval.nix), going on without an input
+//! that can't be fetched (inputs.rs, call.nix); a file by itself is read
+//! without Nix (nix/expr.rs). A service comes over where nixpkgs' package
+//! ships the unit, the unit is one command, or all its NixOS module makes
+//! of its settings has a place in nami (units.rs). Nothing is dropped silently: what has no
 //! nami equivalent is written as a comment at the end of the file.
 //!
 //! A whole computer (`nami import /`) becomes a config repo: see moving.rs.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -23,16 +25,21 @@ use crate::config_edit::{self, Op};
 use crate::index::Index;
 use crate::nix::expr::{Eval, Param, Thunk, Val, SYSTEM};
 
+mod darwin;
 mod dconf;
 mod debian;
 mod evaluated;
 mod generated;
 mod hive;
 mod hm;
+mod inputs;
 pub mod moving;
 mod nixos;
 pub mod nixtool;
+mod packages;
 mod programs;
+mod session;
+mod units;
 mod windows;
 
 pub use nixtool::set_fetch as set_nix_fetch;
@@ -48,14 +55,26 @@ pub enum Kind {
     Flake,
     HomeManager,
     Nixos,
+    Darwin,
 }
 
 impl Kind {
+    /// The flake output with configurations of this kind.
+    fn configurations(self) -> &'static str {
+        match self {
+            Kind::Flake => "devShells",
+            Kind::HomeManager => "homeConfigurations",
+            Kind::Nixos => "nixosConfigurations",
+            Kind::Darwin => "darwinConfigurations",
+        }
+    }
+
     fn describe(self) -> &'static str {
         match self {
             Kind::Flake => "a Nix dev shell",
             Kind::HomeManager => "a home-manager configuration",
             Kind::Nixos => "a NixOS configuration",
+            Kind::Darwin => "a nix-darwin configuration",
         }
     }
 }
@@ -88,9 +107,42 @@ pub struct ProgramFile {
     pub text: Vec<u8>,
 }
 
+/// How a value names a package's file, in place of its store path.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Ref {
+    /// A program, by its name.
+    Command(String),
+    /// A file in the profile.
+    Path(String),
+}
+
+impl Ref {
+    fn text(&self) -> &str {
+        match self {
+            Ref::Command(s) | Ref::Path(s) => s,
+        }
+    }
+}
+
+/// Every system has these: a script that runs one doesn't need its package.
+const BASICS: &[&str] = &[
+    "bash", "bash-interactive", "bashInteractive", "bashNonInteractive", "coreutils", "coreutils-full", "dbus", "diffutils", "findutils", "gawk", "getent", "glibc", "gnugrep", "gnused", "gnutar", "gzip", "hostname", "hostname-debian", "iproute2", "kmod", "less", "ncurses",
+    "procps", "shadow", "su", "sudo", "systemd", "systemdMinimal", "util-linux", "util-linuxMinimal", "which",
+];
+
+/// Of a file's source under /run (a decrypted secret).
+const MADE_AT_START: &str = "which is only there once something has made it: a secret goes in the file itself, as `content secret \"...\"`";
+
+const RUNS_AS: &str = " runs as ";
+
+/// How a package's origin starts when nobody listed it: something else has its store path.
+const FROM_PATH: &str = "a store path in ";
+
 #[derive(Debug, Default)]
 pub struct Found {
     pub packages: Vec<(String, String)>,
+    /// How values name the packages that are here for a store path (`FROM_PATH`).
+    pub refs: BTreeMap<String, BTreeSet<Ref>>,
     pub env: BTreeMap<String, String>,
     pub aliases: BTreeMap<String, String>,
     /// NixOS's `environment.variables`/`sessionVariables`: the computer's.
@@ -118,6 +170,11 @@ pub struct Found {
     /// `home/<path>` next to a user.nami (`files/<path>` next to another nami file).
     pub generated: BTreeMap<String, generated::Generated>,
     pub top: Vec<(Vec<String>, Value)>,
+    /// Files, by their place, and scripts, by name, that a value may name (see Conv::own).
+    pub extras: BTreeMap<String, generated::Generated>,
+    pub scripts: BTreeMap<String, packages::Folder>,
+    /// Package folders written next to the nami file, and listed in it.
+    pub folders: Vec<packages::Folder>,
     /// Nami files added to system.nami's `include:` (`ubuntu`, `docker`).
     pub includes: Vec<String>,
     /// People in a group that's a nami file's `users:`: (group, login, where it was said).
@@ -126,6 +183,10 @@ pub struct Found {
     pub if_included: Vec<(String, Vec<String>, Value)>,
     pub unconverted: Vec<Unconverted>,
     pub warnings: Vec<String>,
+    /// Notes said of several things alike: the note, and what it's about.
+    alike: BTreeMap<String, Vec<String>>,
+    /// Keys only namiOS has, and the command that does the same on another distribution.
+    elsewhere: Vec<(String, String)>,
 }
 
 impl Found {
@@ -141,6 +202,25 @@ impl Found {
             self.warnings.push(msg);
         }
     }
+    /// `what` with a note others have too: they're said together.
+    fn note(&mut self, what: impl Into<String>, note: &str) {
+        self.alike.entry(note.into()).or_default().push(what.into());
+    }
+
+    fn say_together(&mut self) {
+        for (note, what) in std::mem::take(&mut self.alike) {
+            self.warn(format!("{}: {note}", what.join(", ")));
+        }
+        const SHOWN: usize = 6;
+        let all = std::mem::take(&mut self.elsewhere);
+        if !all.is_empty() {
+            let commands: Vec<&str> = all.iter().map(|(_, c)| c.as_str()).take(SHOWN).collect();
+            let more = if all.len() > SHOWN { ", and so on" } else { "" };
+            let keys: Vec<&str> = all.iter().map(|(k, _)| k.as_str()).take(SHOWN).collect();
+            self.warn(format!("only namiOS uses these keys: {}{more}. On another distribution: `{}`{more}", keys.join(", "), commands.join(" && ")));
+        }
+    }
+
     fn package(&mut self, attr: &str, origin: &str) {
         if !self.packages.iter().any(|(a, _)| a == attr) {
             self.packages.push((attr.to_string(), origin.to_string()));
@@ -227,6 +307,7 @@ pub struct Catalog<'a> {
     python: Vec<&'a str>,
     paths: HashMap<&'a str, &'a str>,
     pnames: HashMap<&'a str, &'a str>,
+    unversioned: HashSet<&'a str>,
 }
 
 fn pname(name: &str) -> &str {
@@ -251,18 +332,26 @@ impl<'a> Catalog<'a> {
         }
         let mut python: Vec<&str> = sets.keys().copied().collect();
         python.sort_by_key(|s| std::cmp::Reverse((sets[s], *s)));
-        Catalog { names, python, paths: HashMap::new(), pnames: HashMap::new() }
+        Catalog { names, python, paths: HashMap::new(), pnames: HashMap::new(), unversioned: HashSet::new() }
     }
 
     pub fn from_index(index: &'a Index) -> Self {
         let mut c = Catalog::new(index.iter().map(|(a, _)| a));
         for (attr, pkg) in index.iter() {
             c.pnames.insert(attr, pname(&pkg.name));
+            if pname(&pkg.name) == pkg.name {
+                c.unversioned.insert(attr);
+            }
             for p in pkg.outputs.values().flatten() {
                 c.paths.insert(p.as_str(), attr);
             }
         }
         c
+    }
+
+    /// A package with no version in its name, so a store path without one can be it.
+    pub fn versionless(&self, name: &str) -> bool {
+        self.has(name) && (self.pnames.is_empty() || self.unversioned.contains(name))
     }
 
     pub fn has(&self, attr: &str) -> bool {
@@ -272,7 +361,9 @@ impl<'a> Catalog<'a> {
     /// The attribute whose package is called `pn` (`code` -> `vscode`), the
     /// shortest if several are.
     pub fn attr_for_pname(&self, pn: &str) -> Option<String> {
-        self.pnames.iter().filter(|(_, n)| **n == pn).map(|(a, _)| *a).min_by_key(|a| (a.len(), *a)).map(String::from)
+        // Another language's or system's package only shares the name.
+        const OTHERS: &[&str] = &["haskellPackages.", "rPackages.", "freebsd.", "openbsd.", "netbsd.", "darwin.", "typstPackages."];
+        self.pnames.iter().filter(|(_, n)| **n == pn).map(|(a, _)| *a).filter(|a| !OTHERS.iter().any(|o| a.starts_with(o))).min_by_key(|a| (a.len(), *a)).map(String::from)
     }
 
     pub fn resolve(&self, attr: &str) -> Option<String> {
@@ -340,13 +431,19 @@ pub struct Reader {
     pub found: Found,
     want: Option<Tier>,
     shells: hm::Shells,
+    /// NixOS services whose module's result is known: `service` leaves them to units.rs.
+    modules: BTreeSet<String>,
+    /// The units those modules write.
+    module_units: BTreeSet<String>,
+    /// Read with Nix: an unknown value says why it is, not what it's written as.
+    evaluated: bool,
 }
 
 const SOFT: &str = "not a nixpkgs package, or not one nami can read without Nix";
 
 impl Reader {
     pub fn new(want: Option<Tier>) -> Self {
-        Reader { ev: Eval::default(), found: Found::default(), want, shells: hm::Shells::default() }
+        Reader { ev: Eval::default(), found: Found::default(), want, shells: hm::Shells::default(), modules: BTreeSet::new(), module_units: BTreeSet::new(), evaluated: false }
     }
 
     fn force(&self, t: &Thunk) -> Val {
@@ -389,9 +486,15 @@ impl Reader {
 
     fn finish(&mut self, kind: Kind, file: &Path) {
         self.finish_shells();
-        if kind == Kind::Nixos && self.want == Some(Tier::User) {
+        self.found.say_together();
+        // (Some of the accounts services run as are known by now.)
+        let accounts = self.found.etc_files.get(nixos::SYSUSERS).and_then(Value::as_str).unwrap_or_default().to_string();
+        let top = &self.found.top;
+        let known = |u: &str| top.iter().any(|(p, _)| p.len() == 2 && p[0] == "users" && p[1] == u) || accounts.lines().any(|l| l.starts_with(&format!("u {u} ")));
+        self.found.warnings.retain(|w| !w.split_once(RUNS_AS).and_then(|(_, r)| r.split_once(':')).is_some_and(|(u, _)| known(u)));
+        if matches!(kind, Kind::Nixos | Kind::Darwin) && self.want == Some(Tier::User) {
             self.found.skip(
-                "the rest of the NixOS configuration",
+                if kind == Kind::Nixos { "the rest of the NixOS configuration" } else { "the rest of the nix-darwin configuration" },
                 format!("the computer's: packages, services and /etc files go in system.nami (`sudo nami import {} --to system`)", file.display()),
             );
         }
@@ -429,9 +532,9 @@ impl Reader {
         let Val::Attrs(out) = out else { bail!("couldn't read the outputs of {}", file.display()) };
         let order: &[Kind] = match self.want {
             // A NixOS configuration's home-manager users (yours) before a dev shell.
-            Some(Tier::User) => &[Kind::HomeManager, Kind::Nixos, Kind::Flake],
-            Some(Tier::System) => &[Kind::Nixos, Kind::Flake, Kind::HomeManager],
-            _ => &[Kind::Flake, Kind::HomeManager, Kind::Nixos],
+            Some(Tier::User) => &[Kind::HomeManager, Kind::Nixos, Kind::Darwin, Kind::Flake],
+            Some(Tier::System) => &[Kind::Nixos, Kind::Darwin, Kind::Flake, Kind::HomeManager],
+            _ => &[Kind::Flake, Kind::HomeManager, Kind::Nixos, Kind::Darwin],
         };
         for kind in order {
             match kind {
@@ -445,8 +548,8 @@ impl Reader {
                         return Ok(Kind::Flake);
                     }
                 }
-                Kind::HomeManager | Kind::Nixos => {
-                    let key = if *kind == Kind::Nixos { "nixosConfigurations" } else { "homeConfigurations" };
+                Kind::HomeManager | Kind::Nixos | Kind::Darwin => {
+                    let key = kind.configurations();
                     let Some(Val::Attrs(configs)) = out.get(key).map(|t| self.force(t)) else { continue };
                     let Some(name) = self.pick(&configs, key) else { continue };
                     let config = self.force(&configs[&name]);
@@ -579,6 +682,7 @@ impl Reader {
                 Some(items) => items.join(":"),
                 None => return self.found.skip(what, "a list with values only Nix knows"),
             },
+            Val::Unknown(why) if self.evaluated => return self.found.skip(what, why),
             Val::Unknown(t) => return self.found.skip(what, format!("computed by Nix (`{t}`)")),
             _ => return self.found.skip(what, "not a plain value"),
         };
@@ -608,11 +712,20 @@ impl Reader {
                         self.package(v, origin, tasks);
                     }
                 } else {
-                    let why = if tasks { "a script that uses store paths" } else { "a script built by Nix: keep it as a file in your dotfiles instead" };
-                    self.found.skip(format!("{origin}: {name}"), why);
+                    match packages::script(&name, &text).filter(|_| exact) {
+                        Some(f) => {
+                            self.found.folder(f);
+                            for t in inputs {
+                                let v = self.force(&t);
+                                self.package(v, origin, tasks);
+                            }
+                        }
+                        None => self.found.skip(format!("{origin}: {name}"), "a script with something in it only Nix builds"),
+                    }
                 }
             }
             Val::Null => {}
+            Val::Unknown(why) if self.evaluated => self.found.skip(format!("{origin}: a package"), why),
             Val::Unknown(t) => self.found.unconverted.push(Unconverted { what: t, why: SOFT.into(), soft: true }),
             Val::Str(s, _) => self.found.skip(s, "a string, not a package"),
             Val::Path(p) => self.found.skip(p.display().to_string(), "a local Nix file: a package only Nix can build"),
@@ -672,6 +785,9 @@ impl Reader {
         } else {
             m
         };
+        if kind == Kind::Darwin {
+            return self.darwin(&m, depth);
+        }
         let nixos = kind == Kind::Nixos;
         for (k, t) in m.iter() {
             if user_only && !matches!(k.as_str(), "imports" | "home-manager" | "users" | "programs" | "systemd") {
@@ -741,23 +857,8 @@ impl Reader {
                         }
                     }
                 }
-                "nixpkgs" => {
-                    if let Some(o) = self.ev.select(&v, "overlays")
-                        && !self.ev.list(&o).is_empty() {
-                            self.found.skip("nixpkgs.overlays", "nami uses nixpkgs without overlays; packages an overlay adds or changes aren't in the catalog");
-                        }
-                    if let Some(c) = self.ev.select(&v, "config") {
-                        if let Some(Val::Bool(false)) = self.ev.select(&c, "allowUnfree") {
-                            self.found.unfree = Some(false);
-                        }
-                        if let Some(p) = self.ev.select(&c, "permittedInsecurePackages").and_then(|p| self.strs(&p)).filter(|p| !p.is_empty()) {
-                            self.found.skip(
-                                "nixpkgs.config.permittedInsecurePackages",
-                                format!("allowed here though nixpkgs marks them insecure ({}); nami's catalog leaves insecure packages out, so what needs them may not install", p.join(", ")),
-                            );
-                        }
-                    }
-                }
+                "nixpkgs" => self.nixpkgs(&v),
+                "launchd" if !nixos => self.hm_launchd(&v),
                 "services" => {
                     for (s, t) in self.attrs(&v) {
                         let sv = self.force(&t);
@@ -774,6 +875,24 @@ impl Reader {
                 "virtualisation" if nixos => self.virtualisation(&v),
                 _ if nixos => self.found.skip(k, "NixOS system configuration: nami manages packages, not the OS"),
                 _ => self.found.skip(k, "no nami equivalent"),
+            }
+        }
+    }
+
+    fn nixpkgs(&mut self, v: &Val) {
+        if let Some(o) = self.ev.select(v, "overlays")
+            && !self.ev.list(&o).is_empty() {
+                self.found.skip("nixpkgs.overlays", "nami uses nixpkgs without overlays; packages an overlay adds or changes aren't in the catalog");
+            }
+        if let Some(c) = self.ev.select(v, "config") {
+            if let Some(Val::Bool(false)) = self.ev.select(&c, "allowUnfree") {
+                self.found.unfree = Some(false);
+            }
+            if let Some(p) = self.ev.select(&c, "permittedInsecurePackages").and_then(|p| self.strs(&p)).filter(|p| !p.is_empty()) {
+                self.found.skip(
+                    "nixpkgs.config.permittedInsecurePackages",
+                    format!("allowed here though nixpkgs marks them insecure ({}); nami's catalog leaves insecure packages out, so what needs them may not install", p.join(", ")),
+                );
             }
         }
     }
@@ -872,13 +991,22 @@ impl Reader {
                     self.found.skip(format!("{what}.text"), "refers to Nix store paths or options nami can't know");
                     continue;
                 }
-                (_, Some(Val::Path(p))) => {
+                (_, Some(Val::Path(p))) if p.starts_with("/run") => {
+                    self.found.skip(what, format!("{}, {MADE_AT_START}", p.display()));
+                    continue;
+                }
+                (_, Some(Val::Str(p, true))) if p.starts_with("/run/") => {
+                    self.found.skip(what, format!("{p}, {MADE_AT_START}"));
+                    continue;
+                }
+                (_, Some(Val::Path(p))) if !p.starts_with("/nix/store") => {
                     if !p.exists() {
                         self.found.warn(format!("{what}: {} doesn't exist", p.display()));
                     }
                     source(&p.display().to_string())
                 }
-                (_, Some(Val::Str(p, true))) if p.starts_with('/') && !p.starts_with("/nix/store") => source(&p),
+                // (One of the flake's own files is copied to its place itself: read_generated.)
+                (_, Some(Val::Str(p, true))) if p.starts_with('/') && !p.starts_with("/nix/store") && !p.contains(evaluated::EXTRAS) => source(&p),
                 (_, Some(_)) => {
                     self.found.skip(format!("{what}.source"), "built by Nix, not a file next to your config");
                     continue;
@@ -889,7 +1017,12 @@ impl Reader {
                 }
             };
             if matches!(get(self, "executable"), Some(Val::Bool(true))) {
-                self.found.warn(format!("{what}: nami doesn't make home files executable"));
+                // A program: in home/, where a file keeps its mode.
+                if let Value::String(t) = &content {
+                    self.found.generated.insert(rel, generated::Generated::Program(t.clone()));
+                    continue;
+                }
+                self.found.warn(format!("{what}: {} has to be executable (`chmod +x`)", content["source"].as_str().unwrap_or_default()));
             }
             if get(self, "onChange").is_some() {
                 self.found.skip(format!("{what}.onChange"), "nami doesn't run commands when a file changes");
@@ -902,10 +1035,20 @@ impl Reader {
     /// `settings: org.gnome.desktop.interface: color-scheme`.
     fn dconf(&mut self, m: &BTreeMap<String, Thunk>) {
         for (path, t) in m {
-            let schema = path.trim_matches('/').replace('/', ".");
+            let path = path.trim_matches('/');
+            // Each custom key binding is at a path of its own.
+            let schema = match path.starts_with(dconf::CUSTOM_KEYS) {
+                true => format!("{}:/{path}/", dconf::CUSTOM_SCHEMA),
+                false => path.replace('/', "."),
+            };
             for (key, t) in self.attrs(&self.force(t)) {
                 let v = self.force(&t);
                 let what = format!("dconf.settings.\"{path}\".{key}");
+                if let Some(Val::Str(g, true)) = self.ev.select(&v, "__gvariant") {
+                    let tagged = serde_yaml::value::TaggedValue { tag: serde_yaml::value::Tag::new("gvariant"), value: Value::String(g) };
+                    self.found.settings.entry(schema.clone()).or_default().entry(key).or_insert(Value::Tagged(Box::new(tagged)));
+                    continue;
+                }
                 match self.ev.to_yaml(&v) {
                     Ok(y) if crate::settings::gvariant(&y).is_ok() => {
                         self.found.settings.entry(schema.clone()).or_default().entry(key).or_insert(y);
@@ -946,52 +1089,100 @@ impl Reader {
         }
     }
 
+    /// `users.users.<user>.shell`: true when the user's entry in the system file says it.
+    fn login_shell(&mut self, user: &str, v: &Val, person: bool) -> Option<String> {
+        let user_only = self.want == Some(Tier::User);
+        let Some(sh) = self.ev.select(v, "shell").filter(|s| !matches!(s, Val::Null)) else { return None };
+        let name = match &sh {
+            Val::Pkg(p) => p.clone(),
+            v => v.str().map(|s| s.rsplit('/').next().unwrap_or(s).to_string()).unwrap_or_else(|| "it".into()),
+        };
+        if user_only && crate::home::LOGIN_SHELLS.contains(&name.as_str()) {
+            self.found.login_shell = Some(name.clone());
+            self.found.package(&name, &format!("users.users.{user}.shell"));
+        } else if person && crate::home::LOGIN_SHELLS.contains(&name.as_str()) {
+            self.found.package(&name, &format!("users.users.{user}.shell"));
+            self.found.elsewhere.push((format!("users.{user}.login-shell"), format!("sudo chsh -s \"$(command -v {name})\" {user}")));
+            return Some(name);
+        } else if name != "bash" {
+            self.found.skip(
+                format!("users.users.{user}.shell"),
+                format!("the login shell: nami doesn't change it; run `chsh -s \"$(command -v {name})\"` (the path has to be in /etc/shells)"),
+            );
+        }
+        None
+    }
+
     fn users(&mut self, v: &Val) {
         let users = self.ev.select(v, "users").map(|u| self.attrs(&u)).unwrap_or_default();
         let n = users.len();
         let user_only = self.want == Some(Tier::User);
+        let mut accounts = String::new();
         for (user, t) in users {
             let uv = self.force(&t);
-            if let Some(sh) = self.ev.select(&uv, "shell")
-                && !matches!(sh, Val::Null) && (!user_only || self.is_me(&user, n)) {
-                    let name = match &sh {
-                        Val::Pkg(p) => p.clone(),
-                        v => v.str().map(|s| s.rsplit('/').next().unwrap_or(s).to_string()).unwrap_or_else(|| "it".into()),
-                    };
-                    if user_only && crate::home::LOGIN_SHELLS.contains(&name.as_str()) {
-                        self.found.login_shell = Some(name.clone());
-                        self.found.package(&name, &format!("users.users.{user}.shell"));
-                    } else if !(user_only && name == "bash") {
-                        self.found.skip(
-                            format!("users.users.{user}.shell"),
-                            format!("the login shell: nami doesn't change it; run `chsh -s \"$(command -v {name})\"` (the path has to be in /etc/shells)"),
-                        );
-                    }
-                }
+            if user_only && !self.is_me(&user, n) {
+                continue;
+            }
+            if !user_only && (!user.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') || user.chars().any(|c| c.is_ascii_uppercase())) {
+                self.found.skip(format!("users.users.{user}"), "a login is lowercase letters, digits, - and _, starting with a letter");
+                continue;
+            }
+            // A person, not a service account.
+            let person = matches!(self.ev.select(&uv, "isNormalUser"), Some(Val::Bool(true)));
+            if !user_only && matches!(self.ev.select(&uv, "isSystemUser"), Some(Val::Bool(true))) {
+                accounts += &self.service_account(&user, &uv);
+                continue;
+            }
+            let shell = if user_only || person { self.login_shell(&user, &uv, person && !user_only) } else { None };
             let groups = self.ev.select(&uv, "extraGroups").and_then(|g| self.strs(&g)).unwrap_or_default();
-            // A person, not a service account. An admin if in wheel.
-            if !user_only && matches!(self.ev.select(&uv, "isNormalUser"), Some(Val::Bool(true))) {
+            // (Several files may each add the same one.)
+            let mut seen = BTreeSet::new();
+            let groups: Vec<String> = groups.into_iter().filter(|g| seen.insert(g.clone())).collect();
+            let what = format!("users.users.{user}.extraGroups");
+            let (feature, mut more): (Vec<String>, Vec<String>) = groups.into_iter().partition(|g| feature_group(g).is_some());
+            for f in feature {
+                self.found.group_members.push((f, user.clone(), what.clone()));
+            }
+            if !user_only && person {
                 let mut me = Mapping::new();
-                if groups.iter().any(|g| g == "wheel") {
+                // An admin if in wheel.
+                if more.iter().any(|g| g == "wheel") {
+                    more.retain(|g| g != "wheel");
                     me.insert("admin".into(), Value::Bool(true));
                 }
                 if let Some(Val::Str(d, true)) = self.ev.select(&uv, "description") {
                     me.insert("name".into(), Value::String(d));
                 }
+                if !more.is_empty() {
+                    self.found.elsewhere.push((format!("users.{user}"), format!("sudo usermod -aG {} {user}", more.join(","))));
+                    me.insert("groups".into(), Value::Sequence(std::mem::take(&mut more).into_iter().map(Value::String).collect()));
+                }
+                let keys = self.ev.select(&uv, "openssh").and_then(|o| self.ev.select(&o, "authorizedKeys")).and_then(|k| self.ev.select(&k, "keys")).map(|k| self.ev.list(&k)).unwrap_or_default();
+                let (mut good, mut bad) = (Vec::new(), 0);
+                for k in keys {
+                    match k {
+                        Val::Str(k, true) if good.contains(&Value::String(k.trim().into())) => {}
+                        Val::Str(k, true) if crate::config::computer::ssh_key(k.trim()).is_ok() => good.push(Value::String(k.trim().into())),
+                        _ => bad += 1,
+                    }
+                }
+                if !good.is_empty() {
+                    me.insert("ssh-key".into(), if good.len() == 1 { good.remove(0) } else { Value::Sequence(good) });
+                }
+                if let Some(sh) = shell {
+                    me.insert("login-shell".into(), Value::String(sh));
+                }
+                if bad > 0 {
+                    self.found.skip(format!("users.users.{user}.openssh.authorizedKeys.keys"), format!("{bad} of them with options in front, or not whole: put them in ~/.ssh/authorized_keys"));
+                }
                 self.found.top.push((path(&["users", &user]), Value::Mapping(me)));
+                self.password(&user, &uv);
             }
-            if !user_only || self.is_me(&user, n) {
-                let what = format!("users.users.{user}.extraGroups");
-                let (feature, g): (Vec<String>, Vec<String>) = groups.into_iter().partition(|g| feature_group(g).is_some());
-                for f in feature {
-                    self.found.group_members.push((f, user.clone(), what.clone()));
-                }
-                if !g.is_empty() {
-                    self.found.skip(what, format!("accounts are the distro's: `sudo usermod -aG {} {user}` (a group that doesn't exist yet comes with the package that uses it)", g.join(",")));
-                }
+            if !more.is_empty() {
+                self.found.skip(what, format!("`sudo usermod -aG {} {user}`", more.join(",")));
             }
             let Some(pkgs) = self.ev.select(&uv, "packages") else { continue };
-            if self.want == Some(Tier::User) && self.is_me(&user, n) {
+            if user_only {
                 for item in self.ev.list(&pkgs) {
                     self.package(item, &format!("users.users.{user}.packages"), false);
                 }
@@ -999,8 +1190,57 @@ impl Reader {
                 self.found.skip(format!("users.users.{user}.packages"), format!("{user}'s own apps: import them into their user.nami with `nami import <file> --to user`"));
             }
         }
-        if !user_only {
-            self.found.skip("users", "accounts are the distro's; on a computer nami made, the people are in `users` (`nami usb` asks for their passwords), the rest (service accounts, uids, passwords) is NixOS-only");
+        if user_only {
+            return;
+        }
+        for (group, t) in self.ev.select(v, "groups").map(|g| self.attrs(&g)).unwrap_or_default() {
+            let g = self.force(&t);
+            let id = match self.ev.select(&g, "gid") {
+                Some(Val::Int(n)) => n.to_string(),
+                _ => "-".into(),
+            };
+            accounts += &format!("g {group} {id}\n");
+            for m in self.ev.select(&g, "members").and_then(|m| self.strs(&m)).unwrap_or_default() {
+                accounts += &format!("m {m} {group}\n");
+            }
+        }
+        if !accounts.is_empty() {
+            self.found.etc_files.entry(nixos::SYSUSERS.into()).or_insert(Value::String(accounts));
+            self.found.warn(format!("{}: the accounts and groups for services are made at the next start, or now with `sudo systemd-sysusers`", nixos::SYSUSERS));
+        }
+    }
+
+    /// A service's account, as a line of sysusers.d.
+    fn service_account(&mut self, user: &str, v: &Val) -> String {
+        let text = |r: &Self, k: &str| match r.ev.select(v, k) {
+            Some(Val::Str(s, true)) if !s.is_empty() => Some(s),
+            Some(Val::Path(p)) => Some(p.display().to_string()),
+            _ => None,
+        };
+        let id = match self.ev.select(v, "uid") {
+            Some(Val::Int(n)) => n.to_string(),
+            _ => "-".into(),
+        };
+        if let Some(g) = text(self, "group").filter(|g| g != user) {
+            self.found.skip(format!("users.users.{user}.group"), format!("its own group is {user}, and `sudo usermod -g {g} {user}` changes it"));
+        }
+        // (The shell's store path became a program's name: not a path sysusers takes.)
+        let shell = text(self, "shell").filter(|s| s.starts_with('/'));
+        let home = text(self, "home").unwrap_or_else(|| "-".into());
+        let mut out = format!("u {user} {id} \"{}\" {home}{}\n", text(self, "description").unwrap_or_default().replace('"', "'"), shell.map(|s| format!(" {s}")).unwrap_or_default());
+        for g in self.ev.select(v, "extraGroups").and_then(|g| self.strs(&g)).unwrap_or_default() {
+            out += &format!("m {user} {g}\n");
+        }
+        self.password(user, v);
+        out
+    }
+
+    fn password(&mut self, user: &str, v: &Val) {
+        for k in ["password", "hashedPassword", "initialPassword", "initialHashedPassword", "hashedPasswordFile", "passwordFile"] {
+            if self.ev.select(v, k).is_some_and(|p| !matches!(p, Val::Null) && !matches!(&p, Val::Str(s, _) if s == "!" || s == "*")) {
+                self.found.skip(format!("users.users.{user}.{k}"), format!("passwords aren't imported: `sudo passwd {user}`"));
+                return;
+            }
         }
     }
 
@@ -1169,6 +1409,10 @@ impl Reader {
                 continue;
             }
             let what = format!("programs.{name}.{k}");
+            if let (Val::Unknown(why), true) = (&v, self.evaluated) {
+                self.found.skip(what, why);
+                continue;
+            }
             let on = matches!(v, Val::Bool(true));
             if let Some(d) = &declared
                 && self.package_option(d, &what, k, &v)
@@ -1185,7 +1429,7 @@ impl Reader {
                     }
                 }
                 ("git", _) if self.git(&mut git, k, &v) => {}
-                (_, k) if kind == Kind::Nixos && self.nixos_program_option(name, k, &v) => {}
+                (_, k) if !hm && self.nixos_program_option(name, k, &v) => {}
                 ("zsh", k) if hm && self.zsh_option(k, &v) => {}
                 ("fzf", k) if self.fzf_option(k, &v) => {}
                 ("bash", k) if hm && self.bash_option(k, &v) => {}
@@ -1346,6 +1590,14 @@ impl Reader {
             Ok(x) => x,
             Err(why) => return self.found.skip(what, why),
         };
+        // (go's GOPRIVATE and the like: several, with commas.)
+        if f.format == Format::Env && let Value::Mapping(m) = &mut value {
+            for x in m.values_mut() {
+                if let Value::Sequence(l) = x && let Some(l) = l.iter().map(|i| i.as_str()).collect::<Option<Vec<_>>>() {
+                    *x = Value::String(l.join(","));
+                }
+            }
+        }
         // An env file's ~/ is your home wherever it is.
         if f.format == Format::Env
             && let (Some(home), Value::Mapping(m)) = (self.ev.home_dir.clone(), &mut value)
@@ -1415,11 +1667,14 @@ impl Reader {
         if nixos && name == "udev" {
             return self.udev(&m);
         }
+        if nixos && self.modules.contains(name) {
+            return;
+        }
         if nixos && name == "xserver" {
             self.xkb_hint(v);
         }
         if nixos && DISTRO_SERVICES.contains(&name) {
-            return self.found.skip(what, "part of the desktop or the OS, which the distro sets up: nami leaves it to the distro");
+            return self.found.skip(what, "part of the desktop or the system, which the distribution (and namiOS) sets up");
         }
         let mut handled: Vec<&str> = vec!["enable"];
         match (nixos, name) {
@@ -1501,14 +1756,10 @@ impl Reader {
             }
             (false, "syncthing") if enabled => self.add_service("syncthing", Value::Bool(true), &what, true),
             (true, n) if enabled && DISTRO_SERVICES.contains(&n) => {
-                return self.found.skip(what, "part of the desktop or the OS, which the distro sets up: nami leaves it to the distro");
+                return self.found.skip(what, "part of the desktop or the system, which the distribution (and namiOS) sets up");
             }
             _ if enabled => {
-                let why = if nixos {
-                    format!("a NixOS module: it writes the unit from settings nami can't reproduce. If a package ships a unit for it, `<unit>` in `services` runs that (`nami apply` says if the package has none), e.g. `{name}`")
-                } else {
-                    format!("a home-manager module: it writes the unit from settings nami can't reproduce. If a package ships a user unit for it, `<unit>` in `services` in your user.nami runs that, e.g. `{name}`")
-                };
+                let why = if nixos { "a NixOS module: a service of your own in system.nami (`run`), or the distribution's package, can take its place" } else { "a home-manager module: a service of your own in user.nami (`run`) can take its place" };
                 return self.found.skip(what, why);
             }
             _ => return self.found.skip(what, "settings for a service that isn't enabled here: no nami equivalent"),
@@ -1634,6 +1885,14 @@ impl Reader {
                     self.found.skip(format!("{what}.text"), "refers to Nix store paths or options nami can't know");
                     continue;
                 }
+                (_, Some(Val::Path(p))) if p.starts_with("/run") => {
+                    self.found.skip(what, format!("{}, {MADE_AT_START}", p.display()));
+                    continue;
+                }
+                (_, Some(Val::Str(p, true))) if p.starts_with("/run/") => {
+                    self.found.skip(what, format!("{p}, {MADE_AT_START}"));
+                    continue;
+                }
                 (_, Some(Val::Path(p))) => {
                     if !p.exists() {
                         self.found.warn(format!("{what}: {} doesn't exist", p.display()));
@@ -1668,8 +1927,9 @@ impl Reader {
         for (k, t) in self.attrs(v) {
             let sv = self.force(&t);
             match (nixos, k.as_str()) {
-                (true, "services") => {
-                    for (name, t) in self.attrs(&sv) {
+                (true, "timers") => {}
+                (true, "services") if self.want != Some(Tier::User) => {
+                    for (name, t) in self.attrs(&sv).into_iter().filter(|(n, _)| !self.module_units.contains(n)).collect::<Vec<_>>() {
                         let u = self.force(&t);
                         self.nixos_unit(&name, &u, false);
                     }
@@ -1692,13 +1952,39 @@ impl Reader {
                                     self.hm_unit(&name, &u);
                                 }
                             }
-                            "startServices" | "systemctlPath" | "enable" => {}
+                            "startServices" | "systemctlPath" | "enable" | "timers" => {}
                             _ => self.found.skip(format!("systemd.user.{k}"), "no nami equivalent: nami's services are .service units"),
                         }
                     }
                 }
                 _ if nixos => self.found.skip(format!("systemd.{k}"), "NixOS system configuration: nami's services are .service units"),
                 _ => self.found.skip(format!("systemd.{k}"), "no nami equivalent"),
+            }
+        }
+        if nixos && self.want != Some(Tier::User) {
+            self.timers(v, "systemd.timers", "timerConfig", false);
+        } else if let Some(user) = self.ev.select(v, "user") {
+            self.timers(&user, "systemd.user.timers", if nixos { "timerConfig" } else { "Timer" }, true);
+        }
+    }
+
+    /// Timers, once their services are read: a service of nami's says itself when it runs. `keys`:
+    /// where a timer's own settings are.
+    fn timers(&mut self, v: &Val, what: &str, keys: &str, yours: bool) {
+        for (name, t) in self.ev.select(v, "timers").map(|t| self.attrs(&t)).unwrap_or_default() {
+            let timer = self.force(&t);
+            if matches!(self.ev.select(&timer, "enable"), Some(Val::Bool(false))) || (!yours && self.module_units.contains(&name)) {
+                continue;
+            }
+            let settings = self.ev.select(&timer, keys).map(|c| self.attrs(&c)).unwrap_or_default();
+            let settings: Option<Vec<(String, Vec<String>)>> = settings.into_iter().map(|(k, t)| self.unit_values(&self.force(&t)).map(|v| (k, v))).collect();
+            let Some(settings) = settings else {
+                self.found.skip(format!("{what}.{name}"), "refers to values only Nix knows");
+                continue;
+            };
+            let map = if yours { &mut self.found.user_services } else { &mut self.found.services };
+            if let Err(why) = add_timer(map, &name, settings) {
+                self.found.skip(format!("{what}.{name}"), why);
             }
         }
     }
@@ -1858,7 +2144,17 @@ impl Reader {
             None => {}
         }
         if c.run.is_none() && c.script.is_none() && c.other.is_empty() {
-            return self.found.skip(what, "no script or ExecStart of its own: it changes a unit NixOS or a package makes, and nami only changes its own units");
+            // Its settings as a drop-in, for a unit every distribution with systemd has.
+            if user_unit || !units::on_every_system(name) {
+                return self.found.skip(what, format!("it changes a unit NixOS or a package makes: `{name}.service {{ ... }}` under `services` does that, once a package with that unit is installed"));
+            }
+            c.after.retain(|a| a.contains('.'));
+            return match c.change() {
+                // (Only how NixOS restarts it on rebuilds.)
+                Ok(Value::Mapping(m)) if m.is_empty() => {}
+                Ok(v) => self.add_service(&format!("{name}.service"), v, &what, false),
+                Err(why) => self.found.skip(what, why),
+            };
         }
         // NixOS runs a service as root unless it says otherwise; nami's default is a fresh user.
         if c.user.is_none() && !c.dynamic && !user_unit {
@@ -1868,7 +2164,7 @@ impl Reader {
         match wanted_by.as_deref() {
             None | Some([]) if c.at.is_none() => {
                 c.enable = Some(false);
-                self.found.warn(format!("{what} isn't wantedBy anything, so it's installed, not started (enable: false), as on NixOS"));
+                self.found.note(&what, "isn't wantedBy anything, so it's installed, not started (`enable false`), as on NixOS");
             }
             None | Some([]) => {}
             Some(w) if w.iter().all(default_targets) => {}
@@ -1881,7 +2177,7 @@ impl Reader {
                     self.found.package(&p, &format!("{what}.path"));
                 }
                 if let Some(u) = user {
-                    self.found.warn(format!("{what} runs as {u}: NixOS creates the users it's told about, nami doesn't (`useradd --system {u}`, or drop `user:` for a fresh one each run)"));
+                    self.found.warn(format!("{what}{RUNS_AS}{u}: NixOS creates the users it's told about, nami doesn't (`useradd --system {u}`, or drop `user:` for a fresh one each run)"));
                 }
                 self.add_service(name, value, &what, user_unit);
             }
@@ -1917,7 +2213,11 @@ impl Reader {
                 match (section.as_str(), k.as_str(), s) {
                     ("Unit", "Description", Some(d)) => c.description = Some(d.join(" ")),
                     ("Unit", "After", Some(a)) => c.after.extend(a.iter().flat_map(|u| u.split_whitespace().map(String::from))),
-                    ("Service", "ExecStart", Some(e)) if e.len() == 1 && !e[0].contains('%') => c.run = Some(e[0].clone()),
+                    ("Service", "ExecStart", Some(e)) if e.iter().all(|x| user_specifiers(x).is_some()) && one_command(&e).is_some() => match one_command(&e.iter().filter_map(|x| user_specifiers(x)).collect::<Vec<_>>()) {
+                        Some(Ok(run)) => c.run = Some(run),
+                        Some(Err(script)) => c.script = Some(script),
+                        None => {}
+                    },
                     ("Service", "Environment", Some(e)) => {
                         for kv in e.iter().flat_map(|l| l.split_whitespace()) {
                             match kv.trim_matches('"').split_once('=') {
@@ -1943,12 +2243,12 @@ impl Reader {
                 }
             }
         }
-        if c.run.is_none() && c.other.is_empty() {
+        if c.run.is_none() && c.script.is_none() && c.other.is_empty() {
             return self.found.skip(what, "no ExecStart: nami's services run a command");
         }
         if !installed {
             c.enable = Some(false);
-            self.found.warn(format!("{what} has no Install.WantedBy, so it's installed, not started (enable: false), as with home-manager"));
+            self.found.note(&what, "no Install.WantedBy, so it's installed, not started (`enable false`), as with home-manager");
         }
         match c.value() {
             Ok(value) => self.add_service(name, value, &what, true),
@@ -1957,13 +2257,79 @@ impl Reader {
     }
 }
 
+/// A person's unit's command without systemd's % specifiers: the ones there's a variable for, as
+/// that. None: it has others.
+fn user_specifiers(cmd: &str) -> Option<String> {
+    let (mut out, mut chars) = (String::new(), cmd.chars());
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        out += match chars.next()? {
+            '%' => "%",
+            't' => "${XDG_RUNTIME_DIR}",
+            'h' => "${HOME}",
+            _ => return None,
+        };
+    }
+    // The program itself can't be a variable.
+    (!out.starts_with("${")).then_some(out)
+}
+
+/// A unit's commands: one as `run` (Ok), several plain ones as a script's lines (Err).
+fn one_command(starts: &[String]) -> Option<std::result::Result<String, String>> {
+    match starts {
+        [] => None,
+        [one] => Some(Ok(one.clone())),
+        all if all.iter().all(|c| !c.contains(['$', '"', '\'', '\\', '*', '?', ';', '&', '|', '<', '>', '(', ')', '#', '~', '`'])) => Some(Err(all.join("\n") + "\n")),
+        _ => None,
+    }
+}
+
+/// Gives the service a timer starts the timer's settings.
+fn add_timer(services: &mut BTreeMap<String, Value>, name: &str, settings: Vec<(String, Vec<String>)>) -> std::result::Result<(), String> {
+    let (mut at, mut rest, mut unit) = (Vec::new(), Mapping::new(), name.to_string());
+    for (k, v) in settings {
+        match k.as_str() {
+            "Unit" => unit = v.concat(),
+            "OnCalendar" => at = v,
+            _ => {
+                rest.insert(k.into(), if v.len() == 1 { Value::String(v[0].clone()) } else { Value::Sequence(v.into_iter().map(Value::String).collect()) });
+            }
+        }
+    }
+    let Some(service) = services.get_mut(unit.trim_end_matches(".service")).and_then(Value::as_mapping_mut).filter(|m| m.contains_key("run") || m.contains_key("script")) else {
+        return Err("the service it starts isn't converted".into());
+    };
+    if !at.is_empty() {
+        service.insert("at".into(), Value::String(at.remove(0)));
+    } else if !rest.keys().filter_map(Value::as_str).any(|k| k.starts_with("On")) {
+        return Err(format!("it has no time ({}): `at` in the service {unit} says when it runs", rest.keys().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")));
+    }
+    service.remove("enable");
+    if !at.is_empty() {
+        rest.insert("OnCalendar".into(), Value::Sequence(at.into_iter().map(Value::String).collect()));
+    }
+    if !rest.is_empty() {
+        let systemd = service.entry("systemd".into()).or_insert_with(|| Value::Mapping(Mapping::new()));
+        if let Value::Mapping(s) = systemd {
+            s.insert("Timer".into(), Value::Mapping(rest));
+        }
+    }
+    Ok(())
+}
+
 const SSHD_DROPIN: &str = "/etc/ssh/sshd_config.d/10-nami.conf";
+
+/// NixOS services `service` converts by their settings.
+const MAPPED_SERVICES: &[&str] = &["openssh", "tailscale", "syncthing"];
 
 /// NixOS `services.*` that are the distro's job on any other Linux.
 const DISTRO_SERVICES: &[&str] = &[
     "xserver", "displayManager", "desktopManager", "libinput", "pipewire", "pulseaudio", "printing", "avahi", "udev", "dbus", "logind",
     "journald", "resolved", "timesyncd", "getty", "fwupd", "upower", "power-profiles-daemon", "thermald", "blueman", "gnome", "flatpak", "udisks2",
-    "accounts-daemon", "gvfs", "geoclue2", "fprintd", "tlp", "acpid", "chrony", "ntp", "colord",
+    "accounts-daemon", "greetd", "fstrim", "speechd", "gvfs", "geoclue2", "fprintd", "tlp", "acpid", "chrony", "ntp", "colord",
 ];
 
 #[derive(Default)]
@@ -1985,17 +2351,27 @@ struct Custom {
 
 impl Custom {
     fn raw(&mut self, section: &str, key: &str, vals: Vec<String>) {
-        if !vals.is_empty() {
+        // (X-SwitchMethod and the like say how Nix's tools restart it.)
+        if !vals.is_empty() && !key.starts_with("X-") {
             self.raw.entry(section.into()).or_default().entry(key.into()).or_default().extend(vals);
         }
     }
 
-    fn value(mut self) -> std::result::Result<Value, String> {
+    /// Settings for a unit that's there already.
+    fn change(self) -> std::result::Result<Value, String> {
+        self.as_value(false)
+    }
+
+    fn value(self) -> std::result::Result<Value, String> {
+        self.as_value(true)
+    }
+
+    fn as_value(mut self, whole: bool) -> std::result::Result<Value, String> {
         if !self.other.is_empty() {
             self.other.dedup();
             return Err(format!("has {}, which nami can't carry over: write that part of the service yourself", self.other.join(", ")));
         }
-        if self.run.is_none() && self.script.is_none() {
+        if whole && self.run.is_none() && self.script.is_none() {
             return Err("no ExecStart or script".into());
         }
         if self.run.as_deref().is_some_and(|r| r.contains('%')) {
@@ -2074,6 +2450,10 @@ fn program_package(name: &str, kind: Kind) -> Option<&str> {
         "home-manager" | "man" | "info" | "bash" | "command-not-found" | "dconf" | "nix-ld" | "xwayland" | "gnupg" | "ssh" | "fuse" | "nix-index-database" | "texlive" => return None,
         "gpg" => "gnupg",
         "password-store" => "pass",
+        "adb" => "android-tools",
+        "appimage" => "appimage-run",
+        "kdeconnect" => "kdePackages.kdeconnect-kde",
+        "nm-applet" => "networkmanagerapplet",
         "java" => "jdk",
         "neovim" => "neovim",
         "git" if kind == Kind::Nixos => "git",
@@ -2098,8 +2478,7 @@ pub fn nix_shell_packages(flake_dir: &Path, timeout: Duration, extra: &[&str]) -
     let nix = nixtool::get()?;
     let deadline = Instant::now() + timeout;
     for attr in [format!("devShells.{SYSTEM}.default"), format!("devShell.{SYSTEM}")] {
-        let mut child = nix
-            .command()
+        let mut child = session::unattended(&mut nix.command())
             .args(["eval", "--json", "--no-write-lock-file"])
             .args(extra)
             .arg(format!("path:{}#{attr}", flake_dir.display()))
@@ -2120,8 +2499,7 @@ pub fn nix_shell_packages(flake_dir: &Path, timeout: Duration, extra: &[&str]) -
                 Ok(Some(s)) => break Some(s),
                 Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
                 _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    session::end(&mut child);
                     break None;
                 }
             }
@@ -2173,7 +2551,7 @@ fn merge_nix(found: &mut Found, pkgs: &[NixPkg], catalog: Option<&Catalog>) {
 fn check_packages(found: &mut Found, catalog: Option<&Catalog>) {
     let mut out: Vec<(String, String)> = Vec::new();
     for (attr, origin) in std::mem::take(&mut found.packages) {
-        let name = match catalog {
+        let name = match catalog.filter(|_| !attr.contains(':')) {
             None => Some(attr.clone()),
             Some(c) => c.resolve(&attr),
         };
@@ -2194,6 +2572,100 @@ fn check_packages(found: &mut Found, catalog: Option<&Catalog>) {
         found.warn("no catalog on this machine, so package names weren't checked (`nami update` fetches one)");
     }
     found.packages = out;
+}
+
+/// Leaves out the packages only a store path brought, when what it was in wasn't converted, or it's
+/// a program every system has.
+fn only_what_is_used(found: &mut Found) {
+    if found.refs.is_empty() && found.extras.is_empty() && found.scripts.is_empty() {
+        return;
+    }
+    let mut text = String::new();
+    let mut add = |v: &Value| text += &serde_yaml::to_string(v).unwrap_or_default();
+    found.files.values().chain(found.etc_files.values()).chain(found.services.values()).for_each(&mut add);
+    found.settings.values().flat_map(BTreeMap::values).chain(found.package_settings.values().flat_map(BTreeMap::values)).for_each(&mut add);
+    for t in found.env.values().chain(found.aliases.values()).chain(found.shell.values()).chain(found.tasks.values()) {
+        text += t;
+        text.push('\n');
+    }
+    for t in found.program_files.values().flatten().map(|f| f.text.as_slice()).chain(found.generated.values().filter_map(|g| match g {
+        generated::Generated::Text(t) | generated::Generated::Program(t) | generated::Generated::Link(t) => Some(t.as_bytes()),
+        _ => None,
+    })) {
+        text += &String::from_utf8_lossy(t);
+        text.push('\n');
+    }
+    for (_, t) in found.folders.iter().flat_map(|f| &f.files) {
+        text += &String::from_utf8_lossy(t);
+        text.push('\n');
+    }
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    // (YAML may fold a long line where it has a space, and escapes quotes: a path is one word.)
+    let named = |text: &str, w: &str| {
+        let w = w.trim_start_matches("\"$(").trim_end_matches(")\"");
+        text.match_indices(w).any(|(i, _)| !text[..i].chars().next_back().is_some_and(word) && !text[i + w.len()..].chars().next().is_some_and(|c| word(c) || c == '/'))
+    };
+    // The files and scripts that are named, and those they name.
+    let (mut extras, mut scripts) = (std::mem::take(&mut found.extras), std::mem::take(&mut found.scripts));
+    // A file in /etc that's one of them is that one, not a link to it.
+    for v in found.etc_files.values_mut() {
+        let own = v.get("source").and_then(Value::as_str).and_then(|s| extras.get(s));
+        match own {
+            Some(generated::Generated::Text(t)) => *v = Value::String(t.clone()),
+            Some(generated::Generated::Bytes(b)) if std::str::from_utf8(b).is_ok() => *v = Value::String(String::from_utf8_lossy(b).into_owned()),
+            _ => {}
+        }
+    }
+    loop {
+        let before = extras.len() + scripts.len();
+        for place in extras.keys().cloned().collect::<Vec<_>>() {
+            if !(named(&text, &place) || text.contains(&format!("{place}/"))) {
+                continue;
+            }
+            let file = extras.remove(&place).unwrap();
+            if let generated::Generated::Text(t) = &file {
+                text += t;
+            }
+            match place.split_once(&format!("/{}/", evaluated::EXTRAS)) {
+                Some((_, name)) => {
+                    found.generated.insert(format!("{}/{name}", evaluated::EXTRAS), file);
+                }
+                None => {
+                    let v = match file {
+                        generated::Generated::Text(t) => Value::String(t),
+                        generated::Generated::Dir(d) => source(&d.display().to_string()),
+                        generated::Generated::Bytes(b) => match String::from_utf8(b) {
+                            Ok(t) => Value::String(t),
+                            Err(_) => {
+                                found.unconverted.push(Unconverted { what: place.clone(), why: "a file of the flake's that isn't text: copy it there".into(), soft: false });
+                                continue;
+                            }
+                        },
+                        _ => continue,
+                    };
+                    found.etc_files.insert(place, v);
+                }
+            }
+        }
+        for name in scripts.keys().cloned().collect::<Vec<_>>() {
+            if named(&text, &name) || named(&text, &format!("bin/{name}")) {
+                let f = scripts.remove(&name).unwrap();
+                text += &f.files.iter().map(|(_, t)| String::from_utf8_lossy(t)).collect::<String>();
+                found.folder(f);
+            }
+        }
+        if extras.len() + scripts.len() == before {
+            break;
+        }
+    }
+    let refs = std::mem::take(&mut found.refs);
+    found.packages.retain(|(p, origin)| {
+        let Some(refs) = refs.get(p).filter(|_| origin.starts_with(FROM_PATH)) else { return true };
+        refs.iter().any(|r| match r {
+            Ref::Command(c) => !BASICS.contains(&p.as_str()) && named(&text, c),
+            Ref::Path(f) => named(&text, f) && !(BASICS.contains(&p.as_str()) && f.ends_with("/bin")),
+        })
+    });
 }
 
 /// Move what the tier has no place for into `unconverted`, and make `source:`
@@ -2326,6 +2798,12 @@ pub fn merge(text: &str, found: &Found, tier: Tier, source_name: &str) -> Result
     let (mut added, mut kept) = (Vec::new(), Vec::new());
     let mut ops: Vec<Op> = Vec::new();
     let listed: Vec<String> = crate::config::listed_packages(&text).into_iter().map(|(n, _)| crate::index::split_version(&n).0.to_string()).collect();
+    for f in &found.folders {
+        if !listed.contains(&f.entry()) {
+            added.push(format!("package {} (from the flake)", f.entry()));
+            ops.extend(crate::config::add_package(&text, &f.entry())?);
+        }
+    }
     // nami's example packages are copied into the repo (see `new::copy_packages`).
     for f in &found.includes {
         let entry = f.clone();
@@ -2416,11 +2894,6 @@ pub fn merge(text: &str, found: &Found, tier: Tier, source_name: &str) -> Result
     for (k, v) in &found.shell {
         set(home(&["shell", k]), Value::String(v.clone()), format!("shell.{k}"));
     }
-    // A file in a format nami writes itself (JSON, TOML, gitconfig...): as settings.
-    let as_settings = |rel: &str, v: &Value| match v {
-        Value::String(t) if crate::home::settings_only(rel) => crate::drift::parse(rel, t).ok().flatten().unwrap_or_else(|| v.clone()),
-        _ => v.clone(),
-    };
     for (k, v) in &found.files {
         set(home(&["files", k]), as_settings(k, v), format!("home file {k}"));
     }
@@ -2480,13 +2953,13 @@ pub fn merge(text: &str, found: &Found, tier: Tier, source_name: &str) -> Result
         Op::Set { path, .. } | Op::Add { path, .. } if path.first().is_some_and(|k| k == "packages") => 1,
         _ => 2,
     });
-    for op in &ops {
+    for op in &together(ops, &existing) {
         text = config_edit::apply(&text, op).with_context(|| format!("adding {:?} to the file", op_label(op)))?;
     }
     if !found.unconverted.is_empty() {
         let mut block = format!("{mark} Not converted from {source_name} (nami import):\n");
-        for u in &found.unconverted {
-            block += &format!("{mark}   {}: {}\n", u.what.replace('\n', " "), u.why);
+        for (what, why) in by_reason(&found.unconverted) {
+            block += &format!("{mark}   {}: {why}\n", what.replace('\n', " "));
         }
         if !tail.contains(block.trim_end()) {
             tail = format!("{tail}\n\n{block}").trim().to_string();
@@ -2496,6 +2969,59 @@ pub fn merge(text: &str, found: &Found, tier: Tier, source_name: &str) -> Result
         text = format!("{}\n\n{tail}\n", text.trim_end());
     }
     Ok((text, added, kept))
+}
+
+/// The keys set under one the file doesn't have yet (`files`, `settings`), and the packages and
+/// services added to none, as one edit each: every edit reads the whole file again, and there can be hundreds.
+fn together(ops: Vec<Op>, existing: &Value) -> Vec<Op> {
+    fn put(m: &mut Mapping, path: &[String], value: Value) {
+        let Some((key, rest)) = path.split_first() else { return };
+        if rest.is_empty() {
+            m.insert(key.as_str().into(), value);
+        } else if let Value::Mapping(inner) = m.entry(key.as_str().into()).or_insert_with(|| Value::Mapping(Mapping::new())) {
+            put(inner, rest, value);
+        }
+    }
+    let mut out: Vec<Op> = Vec::new();
+    for op in ops {
+        let (path, list) = match &op {
+            Op::Set { path, .. } if path.len() > 1 => (path, false),
+            Op::Add { path, .. } if path.len() == 1 && ["packages", "services"].contains(&path[0].as_str()) => (path, true),
+            _ => {
+                out.push(op);
+                continue;
+            }
+        };
+        if existing.get(path[0].as_str()).is_some() {
+            out.push(op);
+            continue;
+        }
+        let top = path[0].clone();
+        if !matches!(out.last(), Some(Op::Set { path, .. }) if path.len() == 1 && path[0] == top) {
+            out.push(Op::Set { path: vec![top], value: if list { Value::Sequence(Vec::new()) } else { Value::Mapping(Mapping::new()) } });
+        }
+        match (out.last_mut(), op) {
+            (Some(Op::Set { value: Value::Mapping(m), .. }), Op::Set { path, value }) => put(m, &path[1..], value),
+            (Some(Op::Set { value: Value::Sequence(l), .. }), Op::Add { value, .. }) => l.push(value),
+            (_, op) => out.push(op),
+        }
+    }
+    out
+}
+
+/// What isn't converted, all that's for the same reason together.
+fn by_reason(all: &[Unconverted]) -> Vec<(String, &str)> {
+    let mut out: Vec<(String, &str)> = Vec::new();
+    for u in all {
+        match out.iter_mut().find(|(_, why)| *why == u.why) {
+            Some((what, _)) => {
+                what.push_str(", ");
+                what.push_str(&u.what);
+            }
+            None => out.push((u.what.clone(), &u.why)),
+        }
+    }
+    out
 }
 
 fn op_label(op: &Op) -> String {
@@ -2508,6 +3034,9 @@ pub struct Options {
     pub path: PathBuf,
     pub to: Option<Tier>,
     pub file: Option<PathBuf>,
+    /// Which of a flake's configurations, and whose home-manager settings in it.
+    pub host: Option<String>,
+    pub user: Option<String>,
     pub dry_run: bool,
     pub json: bool,
 }
@@ -2556,17 +3085,20 @@ pub fn plan(opts: &Options, catalog: Option<&Catalog>) -> Result<Plan> {
     // configuration whatever its shape; the reader is the fallback.
     let (mut evaluated, mut nix_error) = (None, None);
     if nix_ok {
-        let secs = std::env::var("NAMI_IMPORT_NIX_TIMEOUT").ok().and_then(|s| s.parse().ok()).unwrap_or(600);
-        match evaluated::evaluate(&dir, opts.to.unwrap_or(Tier::User), Duration::from_secs(secs)) {
+        let secs = std::env::var("NAMI_IMPORT_NIX_TIMEOUT").ok().and_then(|s| s.parse().ok()).unwrap_or(900);
+        match evaluated::evaluate(&dir, opts.to, opts.host.as_deref(), opts.user.as_deref(), Instant::now() + Duration::from_secs(secs)) {
             Ok(Some(e)) => evaluated = Some(e),
             Ok(None) => {}
+            Err(why) if why.starts_with(evaluated::WHICH) || why.starts_with(evaluated::NOT_THERE) => {
+                return Err(crate::errors::coded_hint(crate::errors::Code::InvalidArgs, why, "Say which: `nami import <flake> --host <name>`"));
+            }
             Err(why) => {
                 reader.found.warn(format!("Nix couldn't evaluate the flake ({why}), so it was read without Nix"));
                 nix_error = Some(why);
             }
         }
     }
-    let kind = match &evaluated {
+    let kind = match &mut evaluated {
         Some(e) => {
             let tier = opts.to.unwrap_or(if e.kind == Kind::HomeManager { Tier::User } else { Tier::System });
             reader.read_evaluated(e, catalog, tier, &file)
@@ -2595,7 +3127,7 @@ pub fn plan(opts: &Options, catalog: Option<&Catalog>) -> Result<Plan> {
     let tier = opts.to.unwrap_or(match kind {
         Kind::Flake => Tier::Project,
         Kind::HomeManager => Tier::User,
-        Kind::Nixos => Tier::System,
+        Kind::Nixos | Kind::Darwin => Tier::System,
     });
     let target = match (&opts.file, tier) {
         (Some(f), _) => std::path::absolute(f)?,
@@ -2604,11 +3136,76 @@ pub fn plan(opts: &Options, catalog: Option<&Catalog>) -> Result<Plan> {
         (None, Tier::System) => crate::config::system_file(),
     };
     retarget(&mut found, tier, &crate::cmd::files::base_of(&target));
+    only_what_is_used(&mut found);
+    unsayable(&mut found, tier);
     let text = std::fs::read_to_string(&target).unwrap_or_default();
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let (yaml, added, kept) = merge(&crate::convert::started(&target, &text), &found, tier, &name)?;
     let writes = writes(&text, &found);
     Ok(Plan { kind, tier, target, found, yaml, added, kept, writes })
+}
+
+/// A file in a format nami writes itself whose settings its language can't say: your own stays a
+/// file, in home/; another is listed.
+fn unsayable(found: &mut Found, tier: Tier) {
+    let sayable = |rel: &str, v: &Value| {
+        let settings = as_settings(rel, v);
+        // (A setting that's called as a file's own options are would be one.)
+        if matches!(v, Value::String(_)) && ["source", "content"].iter().any(|k| settings.get(k).is_some()) {
+            return false;
+        }
+        let op = Op::Set { path: path(&["files", rel]), value: settings };
+        matches!(v, Value::String(_)) && !crate::home::settings_only(rel) || config_edit::apply("packages:\n  - x\n", &op).is_ok_and(|_| crate::convert::convert_in("packages:\n  - x\n", "user", "x", None).is_ok_and(|t| config_edit::apply(&t, &op).is_ok()))
+    };
+    // Settings from another version of an app: a key it doesn't have here, or a value it doesn't take.
+    for (schema, keys) in std::mem::take(&mut found.settings) {
+        for (key, v) in keys {
+            let why = match crate::settings::check_key(&schema, &key, &v) {
+                crate::settings::KeyCheck::KeyMissing(_) => "a setting the app here doesn't have",
+                crate::settings::KeyCheck::NotAllowed(_) => "a value the app here doesn't take",
+                _ => {
+                    found.settings.entry(schema.clone()).or_default().insert(key, v);
+                    continue;
+                }
+            };
+            found.skip(format!("settings.{schema}.{key}"), why);
+        }
+    }
+    for (rel, v) in std::mem::take(&mut found.files) {
+        let named = if tier == Tier::Project { rel.clone() } else { format!("~/{rel}") };
+        if sayable(&named, &v) {
+            found.files.insert(rel, v);
+            continue;
+        }
+        let text = match &v {
+            Value::String(t) => Some(t.clone()),
+            v => crate::home::render(&rel, v).ok(),
+        };
+        match text.filter(|_| tier == Tier::User) {
+            Some(t) => {
+                found.generated.insert(rel, generated::Generated::Text(t));
+            }
+            None => found.skip(format!("home file {rel}"), "its settings can't be written in a nami file"),
+        }
+    }
+    for (p, v) in std::mem::take(&mut found.etc_files) {
+        if sayable(&p, &v) {
+            found.etc_files.insert(p, v);
+        } else {
+            found.skip(p, "its settings can't be written in a nami file: put it next to system.nami, with `source`");
+        }
+    }
+}
+
+/// A file in a format nami writes itself (JSON, TOML, gitconfig...), as settings.
+fn as_settings(rel: &str, v: &Value) -> Value {
+    match v {
+        Value::String(t) if crate::home::settings_only(rel) => match crate::drift::parse(rel, t).ok().flatten() {
+            Some(m) => m,
+            None => v.clone(),
+        },
+        _ => v.clone(),
+    }
 }
 
 /// The program files `merge` links that the nami file didn't have yet.
@@ -2671,6 +3268,7 @@ pub fn run(opts: Options, index: Option<&Index>) -> Result<()> {
             generated::write(&ours, &dir).with_context(|| format!("writing {}", dir.display()))?;
         }
         write_program_files(&base.join(crate::dotfiles::HOME), &plan.writes)?;
+        packages::write(&f.folders, &base).with_context(|| format!("writing {}", base.join(packages::DIR).display()))?;
         if plan.target == crate::config::system_file() {
             crate::cmd::setup::system_dir(&crate::config::hostname().unwrap_or_else(|| "computer".into()))?;
         }
@@ -2736,8 +3334,8 @@ fn summary(plan: &Plan, dry_run: bool) {
     }
     if !f.unconverted.is_empty() {
         out += &format!("not converted ({}, listed at the end of the file):\n", f.unconverted.len());
-        for u in &f.unconverted {
-            out += &format!("  - {}: {}\n", u.what, u.why);
+        for (what, why) in by_reason(&f.unconverted) {
+            out += &format!("  - {what}: {why}\n");
         }
     }
     for w in &f.warnings {
@@ -2767,6 +3365,11 @@ fn summary(plan: &Plan, dry_run: bool) {
     } else {
         print!("{out}");
     }
+}
+
+/// Whether a path is a plain one below the folder it's joined to.
+fn stays_inside(rel: &str) -> bool {
+    !rel.is_empty() && Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
 #[cfg(test)]
@@ -2870,7 +3473,7 @@ mod tests {
         assert_eq!(f.includes, ["docker"]);
         let tops: BTreeMap<String, Value> = f.top.iter().map(|(p, v)| (p.join("."), v.clone())).collect();
         let yv = |s: &str| -> Value { serde_yaml::from_str(s).unwrap() };
-        assert_eq!(tops["users.ada"], yv("{ admin: true, name: Ada }"));
+        assert_eq!(tops["users.ada"], yv("{ admin: true, name: Ada, groups: [networkmanager] }"));
         assert_eq!(f.etc_files["/etc/docker/daemon.json"], yv("{ content: { log-driver: json-file, data-root: /srv/docker, registry-mirrors: [https://mirror.example.org], default-address-pools: [{ base: 172.30.0.0/16, size: 24 }] }, restarts: docker.service }"));
         assert_eq!(f.group_members, [("docker".to_string(), "ada".to_string(), "users.users.ada.extraGroups".to_string())]);
         let u = unconverted(&f);
@@ -2879,15 +3482,15 @@ mod tests {
         }
         let mut sys = Found { includes: f.includes.clone(), top: f.top.clone(), group_members: f.group_members.clone(), ..Default::default() };
         retarget(&mut sys, Tier::System, Path::new("/"));
-        assert!(sys.top.iter().any(|(p, v)| p.join(".") == "users.ada" && *v == yv("{ admin: true, name: Ada, groups: [docker] }")), "{:?}", sys.top);
+        assert!(sys.top.iter().any(|(p, v)| p.join(".") == "users.ada" && *v == yv("{ admin: true, name: Ada, groups: [networkmanager, docker] }")), "{:?}", sys.top);
         assert!(!sys.unconverted.iter().any(|u| u.what.contains("extraGroups")), "{:?}", sys.unconverted);
         let mut user = Found { includes: f.includes.clone(), group_members: f.group_members.clone(), ..Default::default() };
         retarget(&mut user, Tier::User, Path::new("/"));
         assert!(user.top.is_empty() && unconverted(&user) == ["- docker", "users.users.ada.extraGroups"], "{:?}", user.unconverted);
         let u = unconverted(&f);
-        for w in ["hardware-configuration.nix", "boot.loader", "networking.hostName", "services.openssh", "users.users.ada.packages", "home-manager.users.ada",
+        for w in ["hardware-configuration.nix", "boot.loader", "services.openssh", "users.users.ada.packages", "home-manager.users.ada",
             "services.openssh.openFirewall", "services.xserver", "services.tailscale.useRoutingFeatures", "services.syncthing.dataDir", "services.postgresql",
-            "environment.etc.\"sudoers\"", "environment.etc.\"resolv.conf\".source", "systemd.services.nix-daemon", "time.timeZone"] {
+            "environment.etc.\"sudoers\"", "environment.etc.\"resolv.conf\".source", "systemd.services.nix-daemon"] {
             assert!(u.contains(&w), "{w} not in {u:?}");
         }
         assert!(!u.iter().any(|w| w.starts_with("services.printing")), "off: says nothing: {u:?}");
@@ -2895,8 +3498,8 @@ mod tests {
         assert!(why("services.openssh").contains("ships no unit"));
         assert!(why("environment.etc.\"sudoers\"").contains("sudoers.d"));
         assert_eq!(f.services["backup"], serde_yaml::from_str::<Value>("script: |\n  cd /srv\n  tar czf /backup/srv.tgz .\nuser: root").unwrap(), "several lines: a script");
-        assert!(why("time.timeZone").contains("timedatectl set-timezone Europe/Copenhagen"));
-        assert!(why("networking.hostName").contains("hostnamectl set-hostname laptop"));
+        assert_eq!((&tops["timezone"], &tops["hostname"]), (&yv("Europe/Copenhagen"), &yv("laptop")));
+        assert!(f.warnings.iter().any(|w| w.contains("timedatectl set-timezone Europe/Copenhagen")), "elsewhere: {:?}", f.warnings);
         let y = |s: &str| -> Value { serde_yaml::from_str(s).unwrap() };
         assert_eq!(f.services["tailscaled"], y("package: tailscale\nenv: { PORT: '41641' }"));
         assert_eq!(f.services["syncthing@ada"], Value::Bool(true));
@@ -3058,15 +3661,16 @@ mod tests {
         assert_eq!(f.etc_files["/etc/gitconfig"], y("init: { defaultBranch: main }"));
         assert_eq!(f.unfree, Some(false));
         for (what, says) in [
-            ("i18n", "localectl set-locale LANG=en_GB.UTF-8 LC_TIME=de_DE.UTF-8"),
+            ("i18n.extraLocaleSettings", "localectl set-locale LC_TIME=de_DE.UTF-8"),
             ("console.keyMap", "localectl set-keymap uk"),
-            ("services.xserver.xkb", "localectl set-x11-keymap gb \"\" extd"),
             ("programs.localsend.openFirewall", "firewall"),
             ("systemd.user", "--to user"),
         ] {
             assert!(why(&f, what).contains(says), "{what}: {}", why(&f, what));
         }
         assert!(f.warnings.iter().any(|w| w.contains("wayland-sessions")), "{:?}", f.warnings);
+        let top = |k: &str| f.top.iter().find(|(p, _)| *p == [k]).map(|(_, v)| v.as_str().unwrap().to_string());
+        assert_eq!((top("keyboard"), top("language")), (Some("gb(extd)".into()), Some("en_GB.UTF-8".into())));
         retarget(&mut f, Tier::System, &fixture("nixos-desktop"));
         assert!(text_of(&f, nixos::ENVIRONMENT_D).contains("MOZ_ENABLE_WAYLAND=1"));
         assert!(text_of(&f, nixos::PROFILE_D).contains("export MOZ_ENABLE_WAYLAND='1'"));
@@ -3075,6 +3679,94 @@ mod tests {
         let errors: Vec<_> = diags.iter().filter(|d| d.severity == crate::config::Severity::Error).map(|d| &d.message).collect();
         assert!(errors.is_empty(), "{errors:?}\n{text}");
         assert!(text.contains("\nunfree: false\n"), "{text}");
+    }
+
+    #[test]
+    fn a_timer_is_its_services_own() {
+        let mut services = BTreeMap::from([("backup".to_string(), serde_yaml::from_str::<Value>("{ run: backup, enable: false }").unwrap()), ("nix".to_string(), Value::Bool(true))]);
+        let set = |k: &str, v: &str| (k.to_string(), vec![v.to_string()]);
+        add_timer(&mut services, "nightly", vec![set("Unit", "backup.service"), set("OnCalendar", "daily"), set("RandomizedDelaySec", "1h")]).unwrap();
+        assert_eq!(services["backup"], serde_yaml::from_str::<Value>("{ run: backup, at: daily, systemd: { Timer: { RandomizedDelaySec: 1h } } }").unwrap());
+        assert!(add_timer(&mut services, "backup", vec![set("Persistent", "yes")]).unwrap_err().contains("Persistent"));
+        let mut boot = BTreeMap::from([("tick".to_string(), serde_yaml::from_str::<Value>("{ run: tick, enable: false }").unwrap())]);
+        add_timer(&mut boot, "tick", vec![set("OnBootSec", "5min")]).unwrap();
+        assert_eq!(boot["tick"], serde_yaml::from_str::<Value>("{ run: tick, systemd: { Timer: { OnBootSec: 5min } } }").unwrap());
+        assert!(add_timer(&mut services, "gone", vec![set("OnCalendar", "daily")]).unwrap_err().contains("isn't converted"));
+    }
+
+    #[test]
+    fn settings_called_as_a_files_options() {
+        let mut f = Found::default();
+        f.files.insert("x.json".into(), Value::String("{\"source\": \"#fff\", \"a\": 1}".into()));
+        unsayable(&mut f, Tier::User);
+        assert!(f.files.is_empty() && matches!(&f.generated["x.json"], generated::Generated::Text(t) if t.contains("#fff")));
+    }
+
+    #[test]
+    fn settings_the_language_cant_say_stay_a_file() {
+        let mut f = Found::default();
+        let odd = "{\"packages\": [{\"a\": 1}, \"b\"], \"x\": 1}";
+        f.files.insert(".config/a.json".into(), Value::String(odd.into()));
+        f.files.insert(".config/b.json".into(), Value::String("{\"x\": 1}".into()));
+        f.files.insert(".config/c.txt".into(), Value::String("text".into()));
+        unsayable(&mut f, Tier::User);
+        // Whichever it can say: nothing is lost, and what's left can be merged.
+        assert_eq!(f.files.len() + f.generated.len(), 3);
+        assert!(f.files.contains_key(".config/b.json") && f.files.contains_key(".config/c.txt"), "{:?}", f.files);
+        let name = Path::new("user.nami");
+        let (text, _, _) = merge(&crate::convert::started(name, ""), &f, Tier::User, "home.nix").unwrap();
+        assert!(crate::lang::read::<Value>(&text).is_ok(), "{text}");
+    }
+
+    #[test]
+    fn many_edits_are_one() {
+        let set = |p: &[&str], v: i64| Op::Set { path: path(p), value: v.into() };
+        let add = |v: &str| Op::Add { path: path(&["services"]), value: v.into() };
+        let ops = vec![set(&["files", "a"], 1), set(&["files", "b"], 2), set(&["settings", "s", "k"], 3), set(&["settings", "s", "l"], 4), set(&["env", "X"], 5), add("one"), add("two")];
+        let y = |s: &str| -> Value { serde_yaml::from_str(s).unwrap() };
+        let done: Vec<(String, Value)> = together(ops, &y("{ env: { Y: 1 } }")).into_iter().map(|o| match o {
+            Op::Set { path, value } | Op::Add { path, value } => (path.join("."), value),
+            _ => panic!(),
+        }).collect();
+        assert_eq!(done, [("files".into(), y("{ a: 1, b: 2 }")), ("settings".into(), y("{ s: { k: 3, l: 4 } }")), ("env.X".into(), y("5")), ("services".into(), y("[one, two]"))]);
+    }
+
+    #[test]
+    fn a_persons_units_commands() {
+        assert_eq!(user_specifiers("ssh-agent -D -a %t/agent").as_deref(), Some("ssh-agent -D -a ${XDG_RUNTIME_DIR}/agent"));
+        assert_eq!(user_specifiers("date +%%s").as_deref(), Some("date +%s"));
+        assert!(user_specifiers("%h/bin/x").is_none() && user_specifiers("x %i").is_none());
+        let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(one_command(&v(&["a b"])), Some(Ok("a b".into())));
+        assert_eq!(one_command(&v(&["a b", "c d"])), Some(Err("a b\nc d\n".into())));
+        assert_eq!(one_command(&v(&["a $b", "c"])), None);
+    }
+
+    #[test]
+    fn the_same_reason_is_said_once() {
+        let u = |what: &str, why: &str| Unconverted { what: what.into(), why: why.into(), soft: false };
+        assert_eq!(by_reason(&[u("a", "x"), u("b", "y"), u("c", "x")]), [("a, c".to_string(), "x"), ("b".to_string(), "y")]);
+    }
+
+    #[test]
+    fn a_store_paths_package_only_where_it_is_used() {
+        let store = |p: &str| (p.to_string(), format!("{FROM_PATH}setting"));
+        let path = |p: &str| Ref::Path(format!("/nix/var/nami/profiles/default{p}"));
+        let mut f = Found {
+            packages: vec![store("curl"), store("jq"), store("coreutils"), store("webfs"), store("nginx"), ("jq".into(), "home.packages".into())],
+            refs: BTreeMap::from([
+                ("curl".into(), BTreeSet::from([Ref::Command("curl".into())])),
+                ("jq".into(), BTreeSet::from([Ref::Command("jq".into())])),
+                ("coreutils".into(), BTreeSet::from([Ref::Command("cat".into())])),
+                ("webfs".into(), BTreeSet::from([path("/etc/mime.types")])),
+                ("nginx".into(), BTreeSet::from([path("")])),
+            ]),
+            ..Default::default()
+        };
+        f.services.insert("x".into(), Value::String("curl x | cat; my-jq; /nix/var/nami/profiles/default/etc/mime.types".into()));
+        only_what_is_used(&mut f);
+        // jq is only another word's part, and coreutils is on every system.
+        assert_eq!(f.packages.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), ["curl", "webfs", "jq"]);
     }
 
     #[test]

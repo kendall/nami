@@ -155,6 +155,9 @@ pub struct User {
     /// The keys they log in with from another computer: the lines of their `.pub` files.
     #[serde(default, rename = "ssh-key", deserialize_with = "one_or_many")]
     pub ssh_key: Vec<String>,
+    /// The shell their terminals and SSH logins open: zsh or fish.
+    #[serde(default, rename = "login-shell")]
+    pub login_shell: Option<String>,
     /// A child: no sudo, no apps of their own, and malcontent's parental controls.
     #[serde(default)]
     pub child: bool,
@@ -249,6 +252,9 @@ pub fn check(os: &Os) -> Vec<String> {
             if let Err(e) = ssh_key(k) {
                 out.push(format!("os.users.{name}.ssh-key: {e}"));
             }
+        }
+        if let Some(sh) = u.login_shell.as_deref().filter(|s| !crate::home::LOGIN_SHELLS.contains(s)) {
+            out.push(format!("os.users.{name}.login-shell: {sh:?}: {}", if sh == "bash" { "bash is the default: leave login-shell out" } else { "zsh or fish" }));
         }
         if u.child && u.admin {
             out.push(format!("os.users.{name}: a child can't be an admin too (child: true or admin: true)"));

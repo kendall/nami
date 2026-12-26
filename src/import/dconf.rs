@@ -50,8 +50,8 @@ fn is_state(key: &str) -> bool {
         && !key.starts_with("switch-") && !key.starts_with("move-to-") && !key.starts_with("toggle-") && !key.contains("keybinding")
 }
 
-const CUSTOM_KEYS: &str = "org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/";
-const CUSTOM_SCHEMA: &str = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding";
+pub const CUSTOM_KEYS: &str = "org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/";
+pub const CUSTOM_SCHEMA: &str = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding";
 
 #[derive(Debug, Default)]
 pub struct Picked {

@@ -284,7 +284,11 @@ ok "${B}nami $version is installed.${N}"
 # taken out (`sudo nami remove nami-gui`, which leaves the recipe), it stays
 # out, here and in updates.
 # A desktop: one in use, or one to log in to (Wayland's or X11's: either is enough).
+# (Windows' Linux has a display for single windows, but no desktop.)
+wsl=""
+if [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then wsl=1; fi
 has_desktop() {
+  [ -z "$wsl" ] || return 1
   [ -n "${XDG_CURRENT_DESKTOP:-}${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] && return 0
   for f in /usr/share/wayland-sessions/*.desktop /usr/share/xsessions/*.desktop; do [ -e "$f" ] && return 0; done
   return 1
@@ -341,16 +345,22 @@ if [ -n "$config" ]; then
 fi
 case $system in *-linux)
   say "  Open a new terminal, then try: ${B}nami install firefox${N}"
-  say "  Log out and back in once, so your app menu shows nami's apps."
+  [ -n "$wsl" ] || say "  Log out and back in once, so your app menu shows nami's apps."
   ;; *)
   # (A Mac: programs for the terminal for now; nami doesn't put the apps it installs in
   # /Applications yet, only its own.)
   say "  Open a new terminal, then try: ${B}nami install ripgrep${N}"
 esac
+if [ -n "$wsl" ] && [ ! -d /run/systemd/system ]; then
+  say "  ${Y}!${N} WSL runs without systemd here, so only root can install. To install as yourself, add"
+  say "    to /etc/wsl.conf, then run ${B}wsl --shutdown${N} in Windows:"
+  say "      [boot]"
+  say "      systemd=true"
+fi
 say "  New to nami? ${B}$BASE/docs/nami/first-apps${N}"
 case $gui in
   installed) say "  ${D}Don't want the app? Remove it with: ${as}nami remove nami-gui${N}" ;;
-  skipped) say "  ${D}Want the app? Add it with: ${as}nami install nami-gui${N}" ;;
+  skipped) [ -n "$wsl" ] || say "  ${D}Want the app? Add it with: ${as}nami install nami-gui${N}" ;;
   mac-installed) say "  ${D}Don't want the app? Move nami from Applications to the Trash.${N}" ;;
   mac-skipped) say "  ${D}Want the app? Run the installer again without --no-app.${N}" ;;
 esac

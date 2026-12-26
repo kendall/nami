@@ -154,6 +154,29 @@ const DAEMON_START: &str = if crate::index::MAC {
 } else {
     "Start it with `sudo systemctl start nami-daemon`."
 };
+/// How the daemon, which other accounts' nami needs, is started on this computer.
+pub fn daemon_start() -> &'static str {
+    let there = |p: &str| std::path::Path::new(p).exists();
+    if !cfg!(test) && !crate::index::MAC && !there("/run/systemd/system") {
+        for (script, start) in [("/etc/init.d/nami-daemon", "Start it with `sudo rc-service nami-daemon start`."), ("/etc/sv/nami-daemon", "Start it with `sudo sv up nami-daemon`.")] {
+            if there(script) {
+                return start;
+            }
+        }
+    }
+    start_of(cfg!(test) || crate::index::MAC || there("/run/systemd/system"), || std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default())
+}
+
+fn start_of(service_manager: bool, kernel: impl Fn() -> String) -> &'static str {
+    if service_manager {
+        DAEMON_START
+    } else if kernel().to_lowercase().contains("microsoft") {
+        "WSL runs without systemd, which starts the daemon. Add `systemd=true` under `[boot]` in /etc/wsl.conf, then run `wsl --shutdown` in Windows."
+    } else {
+        "This computer has no init system nami knows: run `nami daemon` as root, or nami itself as root."
+    }
+}
+
 /// An error as people read it: the system's words for common ones in plain ones, a cause
 /// said once, not twice, and what to do when there's something.
 pub fn plain(text: &str, hint: Option<String>) -> (String, Option<String>) {
@@ -173,7 +196,7 @@ pub fn plain(text: &str, hint: Option<String>) -> (String, Option<String>) {
         return (format!("{what}: couldn't reach {host}"), Some("Check that this computer is online, then try again.".into()));
     }
     if t.contains("connecting to the nami daemon") && (t.contains("Connection refused") || t.contains("No such file")) {
-        return ("the nami daemon isn't running".into(), Some(DAEMON_START.into()));
+        return ("the nami daemon isn't running".into(), Some(daemon_start().into()));
     }
     for (system, plain) in [
         ("No such file or directory", "it doesn't exist"),
@@ -565,6 +588,14 @@ mod tests {
         let v = shape(Code::Failed, "it broke", None);
         assert_eq!(v, serde_json::json!({ "error": { "code": "failed", "message": "it broke" } }));
         assert!(v["error"].get("hint").is_none());
+    }
+
+    #[test]
+    fn starting_the_daemon_without_systemd() {
+        let wsl = || "6.18.58.1-microsoft-standard-WSL2".to_string();
+        assert_eq!(start_of(true, wsl), DAEMON_START);
+        assert!(start_of(false, wsl).contains("/etc/wsl.conf"));
+        assert!(start_of(false, || "6.18.58".into()).contains("nami daemon"));
     }
 
     #[test]

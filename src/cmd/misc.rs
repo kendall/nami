@@ -95,9 +95,10 @@ pub(crate) fn run_once(root: &std::path::Path, package: Option<String>, not_foun
     std::process::exit(code);
 }
 
-pub(crate) fn import(root: &std::path::Path, path: PathBuf, to: Option<import::Tier>, file: Option<PathBuf>, dry_run: bool, json: bool, out: Option<PathBuf>, user: Option<String>, repo: Option<String>, recipes: bool, home: Option<String>, only: Option<Vec<String>>) -> Result<()> {
+pub(crate) fn import(root: &std::path::Path, path: PathBuf, to: Option<import::Tier>, file: Option<PathBuf>, dry_run: bool, json: bool, out: Option<PathBuf>, user: Option<String>, host: Option<String>, repo: Option<String>, recipes: bool, home: Option<String>, only: Option<Vec<String>>) -> Result<()> {
     let index = Store::open_direct_readonly(&root).ok().and_then(|s| Index::load(&s).ok());
     if import::moving::what(&path).is_some() {
+        anyhow::ensure!(host.is_none(), "--host is for a flake with several configurations");
         anyhow::ensure!(to.is_none() && file.is_none() && (!json || home.is_some()), "moving from a computer writes a config repo (--out), not one file");
         anyhow::ensure!(only.is_none() || home.as_deref().is_some_and(|h| !h.is_empty()), "--only picks which of your files --home <folder> copies");
         let make = |what: &str, dir: &std::path::Path| -> Result<()> {
@@ -107,7 +108,7 @@ pub(crate) fn import(root: &std::path::Path, path: PathBuf, to: Option<import::T
         };
         return import::moving::run(import::moving::Options { root: path, out, user, repo, recipes, home, only, json, dry_run }, index.as_ref(), Some(&make));
     }
-    anyhow::ensure!(out.is_none() && user.is_none() && repo.is_none() && !recipes && home.is_none() && only.is_none(), "--out, --user, --repo, --recipes, --home and --only are for moving from a computer (`nami import /`)");
+    anyhow::ensure!(out.is_none() && repo.is_none() && !recipes && home.is_none() && only.is_none(), "--out, --repo, --recipes, --home and --only are for moving from a computer (`nami import /`)");
     // A dotfiles repo or a Stow folder (no Nix in it): its files into home/, linked.
     if path.is_dir() && import::detect(&path, to).is_err() && !matches!(to, Some(import::Tier::System | import::Tier::Project)) {
         anyhow::ensure!(!json, "--json is for a Nix setup; a dotfiles folder's files are listed with --dry-run");
@@ -118,7 +119,7 @@ pub(crate) fn import(root: &std::path::Path, path: PathBuf, to: Option<import::T
     }
     // No Nix here: a flake is evaluated with Nix from the catalog, fetched through the daemon.
     nix_from_catalog(&root, "to read the flake");
-    import::run(import::Options { path, to, file, dry_run, json }, index.as_ref())
+    import::run(import::Options { path, to, file, host, user, dry_run, json }, index.as_ref())
 }
 
 pub(crate) fn doctor_about(json: bool) -> Result<()> {

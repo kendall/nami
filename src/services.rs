@@ -40,7 +40,7 @@ use crate::profile::Entry;
 use crate::store::{write_atomic, Store};
 
 pub const KEYS: &[&str] = &["enable", "run", "script", "at", "package", "user", "env", "after", "restart", "restart-on", "description", "dir", "systemd", "macos"];
-const SECTIONS: &[&str] = &["Unit", "Service", "Install", "Timer"];
+const SECTIONS: &[&str] = &["Unit", "Service", "Install", "Timer", "Socket"];
 pub const RESTART: &[&str] = &["no", "on-success", "on-failure", "on-abnormal", "on-watchdog", "on-abort", "always"];
 const COMPANIONS: &[&str] = &["socket", "timer", "path"];
 /// systemd's own search path for non-absolute commands, after nami's profile.
@@ -94,6 +94,16 @@ impl Service {
 
     fn raw(&self, section: &str, key: &str) -> Option<&Vec<String>> {
         self.systemd.get(section).and_then(|s| s.get(key))
+    }
+
+    /// Whether a timer starts it: `at`, or a time of the Timer section's own (OnBootSec).
+    pub fn is_timed(&self) -> bool {
+        self.at.is_some() || self.is_custom() && self.systemd.get("Timer").is_some_and(|t| t.keys().any(|k| k.starts_with("On") && k != "OnClockChange" && k != "OnTimezoneChange"))
+    }
+
+    /// Whether a socket of its own starts it, at the first connection.
+    pub fn has_socket(&self) -> bool {
+        self.is_custom() && self.systemd.contains_key("Socket")
     }
 }
 
@@ -213,7 +223,7 @@ fn parse_entry(key: &str, value: &Value, macos: bool) -> Result<Service> {
                     "script" => s.script = Some(text(v, &format!("{at}.script"))?),
                     "at" => s.at = Some(text(v, &format!("{at}.at"))?),
                     "systemd" => {
-                        let m = v.as_mapping().ok_or_else(|| anyhow!("{at}.systemd must be sections (Unit, Service, Install, Timer) of keys"))?;
+                        let m = v.as_mapping().ok_or_else(|| anyhow!("{at}.systemd must be sections (Unit, Service, Install, Timer, Socket) of keys"))?;
                         for (sk, sv) in m {
                             let sk = sk.as_str().ok_or_else(|| anyhow!("{at}.systemd: sections are names"))?;
                             ensure!(SECTIONS.contains(&sk), "{at}.systemd.{sk}: one of {}", SECTIONS.join(", "));
@@ -222,7 +232,6 @@ fn parse_entry(key: &str, value: &Value, macos: bool) -> Result<Service> {
                             for (k, v) in keys {
                                 let k = k.as_str().ok_or_else(|| anyhow!("{at}.systemd.{sk}: keys are names"))?;
                                 ensure!(!k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric()), "{at}.systemd.{sk}.{k}: not a systemd key name");
-                                ensure!(k != "ExecStart", "{at}.systemd.{sk}.ExecStart: that's `run` or `script`");
                                 let vals = match v {
                                     Value::Sequence(l) => l.iter().map(|x| raw_value(x, &format!("{at}.systemd.{sk}.{k}"))).collect::<Result<Vec<_>>>()?,
                                     x => vec![raw_value(x, &format!("{at}.systemd.{sk}.{k}"))?],
@@ -298,6 +307,15 @@ fn parse_entry(key: &str, value: &Value, macos: bool) -> Result<Service> {
     for u in &s.after {
         ensure!(valid_unit_name(u) && u.contains('.'), "{at}.after: {u:?} isn't a unit name (like network-online.target)");
     }
+    if s.is_custom() {
+        ensure!(s.raw("Service", "ExecStart").is_none(), "{at}.systemd.Service.ExecStart: that's `run` or `script`");
+        if let Some(sock) = s.systemd.get("Socket") {
+            ensure!(sock.keys().any(|k| k.starts_with("Listen")), "{at}.systemd.Socket: where it listens is missing, like ListenStream 8080 or ListenStream /run/{name}.sock");
+            ensure!(!sock.get("Accept").is_some_and(|v| v.iter().any(|v| matches!(v.as_str(), "yes" | "true" | "1" | "on"))), "{at}.systemd.Socket.Accept: one service takes every connection here (a service per connection isn't supported)");
+            ensure!(!sock.contains_key("Service"), "{at}.systemd.Socket.Service: the socket starts this service");
+            ensure!(!s.is_timed(), "{at}: either a timer or a socket starts it, not both");
+        }
+    }
     for p in &s.restart_on {
         ensure!(p.starts_with('/') && !p.split('/').any(|c| c == ".." || c == "."), "{at}.restart-on: {p:?} must be an absolute path (like /etc/myapp/config.toml)");
     }
@@ -354,6 +372,9 @@ pub struct Unit {
     /// On a Mac, a launchd job's: what's made for it before it starts (crate::launchd).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac: Option<crate::launchd::Prepare>,
+    /// Settings added to a unit of the distribution's, which stays as it was otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adds: bool,
 }
 
 fn header(source: &str, name: &str) -> String {
@@ -414,7 +435,7 @@ pub fn custom_unit(s: &Service, exec: &str, user_units: bool, source: &str) -> S
     u += "\n[Service]\n";
     u += &format!("ExecStart={}\n", if s.script.is_some() { exec.to_string() } else { exec.replace('%', "%%") });
     // A oneshot (or a timer's job) isn't restarted unless asked.
-    let oneshot = s.raw("Service", "Type").is_some_and(|t| t.iter().any(|t| t == "oneshot")) || s.at.is_some();
+    let oneshot = s.raw("Service", "Type").is_some_and(|t| t.iter().any(|t| t == "oneshot")) || s.is_timed();
     match (&s.restart, oneshot, s.raw("Service", "Restart")) {
         (_, _, Some(_)) => {}
         (Some(r), _, None) => u += &format!("Restart={r}\n"),
@@ -437,9 +458,10 @@ pub fn custom_unit(s: &Service, exec: &str, user_units: bool, source: &str) -> S
         }
     }
     u += &raw_lines(s, "Service");
-    if s.at.is_none() || s.systemd.contains_key("Install") {
+    let waits = s.is_timed() || s.has_socket();
+    if !waits || s.systemd.contains_key("Install") {
         u += "\n[Install]\n";
-        if s.raw("Install", "WantedBy").is_none() && s.at.is_none() {
+        if s.raw("Install", "WantedBy").is_none() && !waits {
             u += &format!("WantedBy={}\n", if user_units { "default.target" } else { "multi-user.target" });
         }
         u += &raw_lines(s, "Install");
@@ -448,12 +470,22 @@ pub fn custom_unit(s: &Service, exec: &str, user_units: bool, source: &str) -> S
 }
 
 pub fn timer_unit(s: &Service, source: &str) -> Option<String> {
-    let when = s.at.as_ref()?;
+    if !s.is_timed() {
+        return None;
+    }
     let mut t = header(source, &s.name);
-    t += &format!("\n[Unit]\nDescription=Starts {} ({when})\n\n[Timer]\nOnCalendar={when}\nPersistent=true\n", s.name);
+    match &s.at {
+        Some(when) => t += &format!("\n[Unit]\nDescription=Starts {} ({when})\n\n[Timer]\nOnCalendar={when}\nPersistent=true\n", s.name),
+        None => t += &format!("\n[Unit]\nDescription=Starts {}\n\n[Timer]\n", s.name),
+    }
     t += &raw_lines(s, "Timer");
     t += "\n[Install]\nWantedBy=timers.target\n";
     Some(t)
+}
+
+/// Its own socket, which starts it.
+pub fn socket_unit(s: &Service, source: &str) -> Option<String> {
+    s.has_socket().then(|| format!("{}\n[Unit]\nDescription=Starts {} at its first connection\n\n[Socket]\n{}\n[Install]\nWantedBy=sockets.target\n", header(source, &s.name), s.name, raw_lines(s, "Socket")))
 }
 
 /// A package unit's overrides, as a drop-in. System units always get one:
@@ -485,10 +517,20 @@ pub fn dropin(s: &Service, user_units: bool, source: &str) -> Option<String> {
     if let Some(user) = s.user.as_deref().filter(|_| !user_units) {
         svc += &format!("User={user}\n");
     }
+    // A command here takes the place of the unit's own: systemd adds to it otherwise.
+    if s.raw("Service", "ExecStart").is_some_and(|v| v.first().is_some_and(|f| !f.is_empty())) {
+        svc += "ExecStart=\n";
+    }
     svc += &raw_lines(s, "Service");
     if !svc.is_empty() {
         d += "\n[Service]\n";
         d += &svc;
+    }
+    for section in ["Timer", "Socket"] {
+        let lines = raw_lines(s, section);
+        if !lines.is_empty() {
+            d += &format!("\n[{section}]\n{lines}");
+        }
     }
     let install = raw_lines(s, "Install");
     if !install.is_empty() {
@@ -600,17 +642,26 @@ pub fn build(store: &Store, services: &[Service], packages: &[Entry], user_units
             let text = custom_unit(s, &exec, user_units, source);
             let install = install_dirs(&text, &name, user_units);
             add(&mut files, name.clone(), text)?;
-            match timer_unit(s, source) {
-                Some(timer) => {
-                    // The timer is what's enabled and started; it starts the service.
-                    let tname = format!("{}.timer", s.name);
+            let starter = timer_unit(s, source).map(|t| ("timer", t)).or_else(|| socket_unit(s, source).map(|t| ("socket", t)));
+            match starter {
+                Some((kind, timer)) => {
+                    // The timer or socket is what's enabled and started; it starts the service.
+                    let tname = format!("{}.{kind}", s.name);
                     let tinstall = install_dirs(&timer, &tname, user_units);
                     add(&mut files, tname.clone(), timer)?;
-                    units.push(Unit { name: name.clone(), service: s.name.clone(), files: vec![name], hash: String::new(), enable: false, install, restart_on: Vec::new(), mac: None });
-                    units.push(Unit { name: tname.clone(), service: s.name.clone(), files: vec![tname], hash: String::new(), enable: s.enable, install: tinstall, restart_on: s.restart_on.clone(), mac: None });
+                    // With a socket and a target of its own, it starts with the computer too.
+                    let enable = s.enable && kind == "socket" && s.raw("Install", "WantedBy").is_some();
+                    units.push(Unit { name: name.clone(), service: s.name.clone(), files: vec![name], hash: String::new(), enable, install, restart_on: Vec::new(), mac: None, adds: false });
+                    units.push(Unit { name: tname.clone(), service: s.name.clone(), files: vec![tname], hash: String::new(), enable: s.enable, install: tinstall, restart_on: s.restart_on.clone(), mac: None, adds: false });
                 }
-                None => units.push(Unit { name: name.clone(), service: s.name.clone(), files: vec![name], hash: String::new(), enable: s.enable, install, restart_on: s.restart_on.clone(), mac: None }),
+                None => units.push(Unit { name: name.clone(), service: s.name.clone(), files: vec![name], hash: String::new(), enable: s.enable, install, restart_on: s.restart_on.clone(), mac: None, adds: false }),
             }
+            continue;
+        }
+        if let Some((name, d)) = distribution_unit(store, s, packages, user_units, source) {
+            let rel = format!("{name}.d/50-nami.conf");
+            add(&mut files, rel.clone(), d)?;
+            units.push(Unit { name, service: s.name.clone(), files: vec![rel], hash: String::new(), enable: false, install: Vec::new(), restart_on: s.restart_on.clone(), mac: None, adds: true });
             continue;
         }
         for (file, name, text) in package_units(store, s, packages, user_units)? {
@@ -626,10 +677,28 @@ pub fn build(store: &Store, services: &[Service], packages: &[Entry], user_units
             ensure!(!units.iter().any(|u| u.name == name), "services.{}: {name} is made twice", s.name);
             // A socket or timer goes with its service; the service restarts.
             let restart_on = if name.ends_with(".service") { s.restart_on.clone() } else { Vec::new() };
-            units.push(Unit { name, service: s.name.clone(), files: own, hash: String::new(), enable: s.enable, install, restart_on, mac: None });
+            units.push(Unit { name, service: s.name.clone(), files: own, hash: String::new(), enable: s.enable, install, restart_on, mac: None, adds: false });
         }
     }
     store_units(store, files, units, user_units)
+}
+
+/// Settings for a unit named whole (`ssh.service`) that the distribution has and no installed
+/// package does, as (the unit, its drop-in): the unit stays the distribution's, started or not.
+fn distribution_unit(store: &Store, s: &Service, packages: &[Entry], user_units: bool, source: &str) -> Option<(String, String)> {
+    let unit = s.unit.as_ref().filter(|_| s.package.is_none() && s.enable && s.has_overrides())?;
+    if package_units(store, s, packages, user_units).is_ok() {
+        return None;
+    }
+    let file = match unit.split_once('@') {
+        Some((b, rest)) => format!("{b}@.{}", rest.rsplit_once('.').map_or("service", |(_, k)| k)),
+        None => unit.clone(),
+    };
+    // (On namiOS, systemd's own units are the ones its package has as examples.)
+    let example = format!("example/systemd/{}", if user_units { "user" } else { "system" });
+    let there = if user_units { USER_VENDOR } else { SYSTEM_VENDOR }.iter().any(|d| store.root().join(d.trim_start_matches('/')).join(&file).is_file())
+        || packages.iter().flat_map(|e| &e.paths).any(|p| store.phys(p).join(&example).join(&file).is_file());
+    there.then(|| (unit.clone(), dropin(s, user_units, source).unwrap_or_default().replace("RequiresMountsFor=/nix/store\n", "")))
 }
 
 /// The units a package's service is made of, as (file, unit, its text): the one named whole
@@ -649,7 +718,7 @@ pub fn package_units(store: &Store, s: &Service, packages: &[Entry], user_units:
         let text = from.iter().flat_map(|e| e.paths.iter()).flat_map(|p| unit_dirs(user_units).into_iter().map(move |d| store.phys(p).join(d).join(file_ref))).find_map(|f| fs::read_to_string(f).ok());
         let Some(text) = text else {
             let whose = s.package.as_ref().map_or("none of the installed packages".to_string(), |p| format!("the package {p}"));
-            bail!("services.{}: {whose} has the unit {file}", s.name);
+            bail!("services.{}: {whose} has the unit {file}{}", s.name, if s.package.is_none() && s.has_overrides() { ", and neither does this system" } else { "" });
         };
         let name = instance.as_ref().map_or(file.clone(), |i| file.replacen("@.", &format!("@{i}."), 1));
         return Ok(vec![(file, name, text)]);
@@ -755,6 +824,8 @@ pub struct InstalledUnit {
     pub enable: bool,
     #[serde(default)]
     pub links: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adds: bool,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -762,6 +833,8 @@ pub struct Plan {
     pub stop: Vec<String>,
     pub start: Vec<String>,
     pub restart: Vec<String>,
+    /// The distribution's units whose settings changed: restarted if they run.
+    pub again: Vec<String>,
     pub write: Vec<String>,
     pub delete: Vec<String>,
     pub unlink: Vec<String>,
@@ -781,6 +854,7 @@ impl Plan {
         out.extend(self.write.iter().map(|f| format!("write {f}")));
         out.extend(self.delete.iter().map(|f| format!("delete {f}")));
         out.extend(self.start.iter().map(|u| format!("start {u}")));
+        out.extend(self.again.iter().map(|u| format!("restart {u} if it runs")));
         out.extend(self.restart.iter().map(|u| match self.because.get(u) {
             Some(f) => format!("restart {u} ({f} changed)"),
             None => format!("restart {u}"),
@@ -814,12 +888,20 @@ pub fn plan(old: &Installed, new: Option<&ServicesState>, etc_changed: &[String]
     let new_units: BTreeMap<&str, &Unit> = new.map(|n| n.units.iter().map(|u| (u.name.as_str(), u)).collect()).unwrap_or_default();
     for (name, was) in &old.units {
         match new_units.get(name.as_str()) {
+            None if was.adds => p.again.push(name.clone()),
             None if was.enable => p.stop.push(name.clone()),
             Some(u) if was.enable && !u.enable => p.stop.push(name.clone()),
             _ => {}
         }
     }
     for (name, u) in &new_units {
+        if u.adds {
+            let same = old.units.get(*name).is_some_and(|was| was.hash == u.hash);
+            if !same || etc_changed.iter().any(|c| u.restart_on.iter().any(|w| touches(w, c))) {
+                p.again.push(name.to_string());
+            }
+            continue;
+        }
         match old.units.get(*name) {
             None if u.enable => p.start.push(name.to_string()),
             Some(was) if u.enable && !was.enable => p.start.push(name.to_string()),
@@ -1106,7 +1188,7 @@ impl<'a> Activation<'a> {
                     }
                 }
             }
-            units.insert(u.name.clone(), InstalledUnit { hash: u.hash.clone(), enable: u.enable, links });
+            units.insert(u.name.clone(), InstalledUnit { hash: u.hash.clone(), enable: u.enable, links, adds: u.adds });
         }
         for l in &plan.unlink {
             if let Some(parent) = target.dir.join(l).parent() {
@@ -1126,6 +1208,7 @@ impl<'a> Activation<'a> {
             }
         self.run("start", &plan.start);
         self.run("restart", &plan.restart);
+        self.run("try-restart", &plan.again);
         let scope = if target.user { " (yours)" } else { "" };
         let would = if target.live { "" } else { "would have " }; // offline: nothing runs
         for (verb, units) in [("stopped", &plan.stop), ("started", &plan.start), ("restarted", &plan.restart)] {
@@ -1262,6 +1345,66 @@ mod tests {
     }
 
     #[test]
+    fn a_socket_or_a_time_after_startup_starts_it() {
+        let s = parse("web", &y("{ run: web, systemd: { Socket: { ListenStream: [8080, /run/web.sock] } } }")).unwrap();
+        let sock = socket_unit(&s, "f").unwrap();
+        assert!(sock.contains("[Socket]\nListenStream=8080\nListenStream=/run/web.sock\n") && sock.ends_with("WantedBy=sockets.target\n"), "{sock}");
+        assert!(!custom_unit(&s, "/bin/web", false, "f").contains("[Install]"), "the socket starts it");
+        assert!(timer_unit(&s, "f").is_none());
+        let s = parse("web", &y("{ run: web, systemd: { Timer: { OnBootSec: 5min, OnUnitActiveSec: 1h } } }")).unwrap();
+        let t = timer_unit(&s, "f").unwrap();
+        assert!(t.contains("[Timer]\nOnBootSec=5min\nOnUnitActiveSec=1h\n") && !t.contains("OnCalendar") && !t.contains("Persistent"), "{t}");
+        assert!(!custom_unit(&s, "/bin/web", false, "f").contains("Restart=on-failure"));
+        // Timer keys that are no time leave it a service that starts with the computer.
+        let s = parse("web", &y("{ run: web, systemd: { Timer: { Persistent: true } } }")).unwrap();
+        assert!(timer_unit(&s, "f").is_none());
+        for (text, want) in [
+            ("{ run: web, systemd: { Socket: { SocketMode: '0600' } } }", "where it listens"),
+            ("{ run: web, systemd: { Socket: { ListenStream: 1, Accept: yes } } }", "Accept"),
+            ("{ run: web, at: daily, systemd: { Socket: { ListenStream: 1 } } }", "not both"),
+            ("{ run: web, systemd: { Service: { ExecStart: x } } }", "ExecStart"),
+        ] {
+            assert!(parse("web", &y(text)).unwrap_err().to_string().contains(want), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_command_of_a_packages_unit_is_replaced() {
+        let s = parse("tor", &y("{ systemd: { Service: { ExecStart: /bin/tor -f x } } }")).unwrap();
+        assert!(dropin(&s, false, "f").unwrap().contains("[Service]\nExecStart=\nExecStart=/bin/tor -f x\n"));
+        let s = parse("tor", &y("{ systemd: { Service: { ExecStart: ['', /bin/tor] } } }")).unwrap();
+        assert!(dropin(&s, false, "f").unwrap().contains("[Service]\nExecStart=\nExecStart=/bin/tor\n"));
+    }
+
+    #[test]
+    fn settings_for_the_distributions_own_unit() {
+        let tmp = std::env::temp_dir().join(format!("nami-adds-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("usr/lib/systemd/system")).unwrap();
+        fs::write(tmp.join("usr/lib/systemd/system/ssh.service"), "[Service]\nExecStart=/usr/bin/sshd\n").unwrap();
+        let store = Store::open_direct(&tmp, false).unwrap();
+        let build = |t: &str, name: &str| build(&store, &[parse(name, &y(t)).unwrap()], &[], false, "f");
+        let st = build("{ env: { A: b } }", "ssh.service").unwrap();
+        assert_eq!(st.files.keys().collect::<Vec<_>>(), ["ssh.service.d/50-nami.conf"]);
+        assert!(st.units[0].adds && !st.units[0].enable && st.units[0].install.is_empty());
+        let text = fs::read_to_string(store.phys(&st.path).join("ssh.service.d/50-nami.conf")).unwrap();
+        assert!(text.contains("Environment=\"A=b\"") && !text.contains("RequiresMountsFor"), "{text}");
+        // Added, changed, taken out: restarted if it runs, never started or stopped.
+        let first = plan(&Installed::default(), Some(&st), &[]);
+        assert_eq!((first.again.as_slice(), first.start.len() + first.stop.len() + first.link.len()), (&["ssh.service".to_string()][..], 0));
+        let had = installed(&st);
+        assert!(plan(&had, Some(&st), &[]).is_empty());
+        let other = build("{ env: { A: c } }", "ssh.service").unwrap();
+        assert_eq!(plan(&had, Some(&other), &[]).again, ["ssh.service"]);
+        let gone = plan(&had, None, &[]);
+        assert_eq!((gone.again.as_slice(), gone.stop.len(), gone.delete.as_slice()), (&["ssh.service".to_string()][..], 0, &["ssh.service.d/50-nami.conf".to_string()][..]));
+        // Not there at all, or only turned on: as before.
+        assert!(build("{ env: { A: b } }", "nope.service").unwrap_err().to_string().contains("neither does this system"));
+        assert!(build("true", "ssh.service").is_err());
+        crate::store::remove_tree(&tmp).unwrap();
+    }
+
+    #[test]
     fn package_units_and_dropins() {
         let plain = parse("syncthing", &y("true")).unwrap();
         assert_eq!(dropin(&plain, true, "f"), None);
@@ -1297,14 +1440,14 @@ mod tests {
             path: "/nix/store/x-nami-units".into(),
             user: false,
             files: units.iter().map(|(n, h, _)| (n.to_string(), h.to_string())).collect(),
-            units: units.iter().map(|(n, h, e)| Unit { name: n.to_string(), service: n.to_string(), files: vec![n.to_string()], hash: h.to_string(), enable: *e, install: vec!["multi-user.target.wants".into()], restart_on: Vec::new(), mac: None }).collect(),
+            units: units.iter().map(|(n, h, e)| Unit { name: n.to_string(), service: n.to_string(), files: vec![n.to_string()], hash: h.to_string(), enable: *e, install: vec!["multi-user.target.wants".into()], restart_on: Vec::new(), mac: None, adds: false }).collect(),
         }
     }
 
     fn installed(s: &ServicesState) -> Installed {
         Installed {
             files: s.files.clone(),
-            units: s.units.iter().map(|u| (u.name.clone(), InstalledUnit { hash: u.hash.clone(), enable: u.enable, links: links_of(u).into_iter().map(|l| l.0).collect() })).collect(),
+            units: s.units.iter().map(|u| (u.name.clone(), InstalledUnit { hash: u.hash.clone(), enable: u.enable, links: links_of(u).into_iter().map(|l| l.0).collect(), adds: u.adds })).collect(),
         }
     }
 

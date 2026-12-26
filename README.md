@@ -29,7 +29,7 @@
 curl -fsSL https://namios.dev/install | sh
 ```
 
-Linux on x86_64 or ARM. macOS 14 (Sonoma) or later on Apple silicon or Intel. The [install script](docs/guide/install.md#read-the-script-first) verifies the download against signed checksums. nami is alpha software: `nami report` sends a problem report.
+Linux on x86_64 or ARM. macOS 14 (Sonoma) or later on Apple silicon or Intel. [Windows in WSL 2](docs/guide/install.md#install-on-windows-wsl-2). The [install script](docs/guide/install.md#read-the-script-first) verifies the download against signed checksums. nami is alpha software: `nami report` sends a problem report.
 
 <img src="docs/readme/distros.png" width="100%" alt="Tested on Ubuntu, Debian, Fedora, Arch, openSUSE, Alpine and Void, runs on NixOS, and on macOS.">
 

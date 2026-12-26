@@ -85,7 +85,7 @@ impl Store {
             // tray's place, while root hasn't run nami to move it.
             let socket = daemon_socket(root);
             if !socket.exists() {
-                bail!("the nami daemon isn't running ({} is missing); run nami as root, or start it (install.sh sets it up)", socket.display());
+                return Err(crate::errors::coded_hint(crate::errors::Code::NeedsAdmin, format!("the nami daemon isn't running ({} is missing)", socket.display()), crate::errors::daemon_start()));
             }
             let mut store = Self::open_direct_readonly(root)?;
             store.daemon = Some(socket);
@@ -841,7 +841,12 @@ pub fn write_atomic_mode(path: &Path, data: &[u8], mode: u32) -> Result<()> {
         Err(e) => return Err(e).with_context(|| format!("creating {}", tmp.display())),
     };
     // The umask only ever narrows the mode; this puts back exactly `mode` (passwd stays readable).
-    let written = f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode)).and_then(|_| f.write_all(data)).and_then(|_| f.sync_all());
+    // A Windows drive in WSL has no modes to set; a file for its owner alone isn't written there.
+    let kept = match f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode)) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && mode & 0o044 != 0 => Ok(()),
+        r => r,
+    };
+    let written = kept.and_then(|_| f.write_all(data)).and_then(|_| f.sync_all());
     drop(f);
     if let Err(e) = written.and_then(|_| fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);

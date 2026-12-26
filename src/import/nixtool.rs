@@ -60,7 +60,7 @@ pub fn here() -> bool {
     std::env::var("NAMI_IMPORT_NIX").map_or(on_path("nix").is_some(), |v| v != "0")
 }
 
-fn private_root() -> PathBuf {
+pub fn private_root() -> PathBuf {
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -68,8 +68,10 @@ fn private_root() -> PathBuf {
     cache.join("nami/import-nix")
 }
 
-/// A private store bigger than this is emptied before the next import; it's all fetched again.
+/// A private store bigger than this is emptied before the next import, a day after the last one or
+/// more: one flake's computers and people are often imported after each other, from the same inputs.
 const KEEP: u64 = 4 << 30;
+const AGAIN: Duration = Duration::from_secs(24 * 3600);
 
 impl Nix {
     pub fn command(&self) -> std::process::Command {
@@ -82,6 +84,9 @@ impl Nix {
             c.env("NIX_CONF_DIR", root.join("etc"));
             // No build users: the store is whoever runs nami's, root too.
             c.args(["--option", "build-users-group", "", "--option", "require-drop-supplementary-groups", "false"]);
+            // Reading a configuration writes thousands of small derivations, and waiting for the disk
+            // after each takes most of the time. This store is only a cache.
+            c.args(["--option", "fsync-metadata", "false"]);
             // A Nix from the store looks for certificates where NixOS keeps them.
             if std::env::var_os("NIX_SSL_CERT_FILE").is_none()
                 && let Some(f) = crate::runtime::ca_bundle().map(PathBuf::from).or_else(|| self.certs.clone()) {
@@ -93,9 +98,21 @@ impl Nix {
 
     pub fn tidy(&self, deadline: Instant) {
         let Some(root) = &self.root else { return };
+        let used = root.join("last-import");
+        let recent = std::fs::metadata(&used).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e < AGAIN));
+        let _ = std::fs::create_dir_all(root).and_then(|()| std::fs::write(&used, ""));
+        if recent {
+            return;
+        }
         if size(&root.join("nix/store"), deadline.min(Instant::now() + Duration::from_secs(20))) > KEEP {
             crate::say!("emptying nami's Nix store for imports ({})", root.display());
-            let _ = self.command().args(["store", "gc", "--quiet"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+            let gc = super::session::unattended(&mut self.command()).args(["store", "gc", "--quiet"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+            if let Ok(mut gc) = gc {
+                while matches!(gc.try_wait(), Ok(None)) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                super::session::end(&mut gc);
+            }
         }
     }
 }
