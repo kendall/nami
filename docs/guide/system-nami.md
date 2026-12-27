@@ -4,7 +4,7 @@
 
 ## Install for all users
 
-Members of the distribution's administrator group (`sudo`, `wheel` or `admin`) can change `system.nami`. Run the command without `sudo`:
+Members of the distribution's administrator group (`sudo`, `wheel` or `admin`) can change `system.nami` with `--system`:
 
 ```sh
 nami install --system htop
@@ -43,15 +43,15 @@ system {
 ```
 
 ```sh
-sudo nami apply
+nami apply --system
 ```
 
-Without `sudo`, `nami apply` applies your `user.nami`. Each apply creates a [generation](changes.md) (`change` in nami's output), which `sudo nami undo` reverts.
+Without `--system`, `nami apply` applies your `user.nami`. Each apply creates a [generation](changes.md) (`change` in nami's output), which `nami undo --system` reverts.
 Keys that define a whole system, such as `users`, `timezone` and a name after `system`, are skipped with a warning: the distribution controls these.
 
 ## Services
 
-`sudo nami apply` enables and starts each service listed under `services`:
+`nami apply --system` enables and starts each service listed under `services`:
 
 `/etc/nami/system.nami`
 
@@ -227,7 +227,7 @@ system {
 `--dry-run` lists the units nami would write, start and restart, without changing anything:
 
 ```sh
-sudo nami apply --dry-run
+nami apply --system --dry-run
 ```
 
 ```text
@@ -252,7 +252,7 @@ On macOS, launchd runs the services.
 Changing, removing and undoing a service, and its files in `/etc`, work as on Linux. `nami status` reports whether each service is running.
 
 ```sh
-sudo launchctl print system/dev.namios.svc.myapp    # yours: launchctl print gui/$(id -u)/dev.namios.svc.myapp
+launchctl print system/dev.namios.svc.myapp    # yours: launchctl print gui/$(id -u)/dev.namios.svc.myapp
 ```
 
 Differences from Linux:
