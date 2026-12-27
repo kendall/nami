@@ -276,6 +276,12 @@ pub struct EtcFile {
 }
 
 impl EtcFile {
+    fn matches(&self, path: &Path, current: &str) -> bool {
+        current == self.hash && self.mode.is_none_or(|mode| {
+            path.symlink_metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o7777 == mode)
+        })
+    }
+
     pub fn rel(&self) -> &str {
         self.path.trim_start_matches("/etc/")
     }
@@ -304,7 +310,11 @@ pub fn build(store: &Store, files: &Mapping, base: &Path) -> Result<EtcState> {
             let dest = dir.join(rel);
             fs::create_dir_all(dest.parent().unwrap())?;
             crate::home::write_entry(&dest, rel, content, base).with_context(|| format!("files.{path}"))?;
-            ensure!(mode.is_none() || dest.is_file(), "files.{path}: `mode` is for files, not directories");
+            if let Some(mode) = mode {
+                ensure!(dest.symlink_metadata()?.is_file(), "files.{path}: `mode` is for regular files");
+                // NAR hashes include the owner execute bit. Hash the same bit we install.
+                unfollowed(&dest, false)?.set_permissions(fs::Permissions::from_mode(0o600 | (mode & 0o100)))?;
+            }
             out.push(EtcFile { hash: crate::nar::hash_path(&dest)?.0, path, mode, on_change });
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
@@ -336,9 +346,10 @@ pub fn describe(root: &Path, var_dir: &Path, new: Option<&EtcState>) -> Vec<Stri
         out.push(format!("remove {p}"));
     }
     for f in files {
-        let now = hash(&root.join(f.path.trim_start_matches('/')));
+        let path = root.join(f.path.trim_start_matches('/'));
+        let now = hash(&path);
         match (old.get(&f.path), now) {
-            (_, Some(h)) if h == f.hash => {}
+            (_, Some(h)) if f.matches(&path, &h) => {}
             (Some(_), _) => out.push(format!("update {}", f.path)),
             (None, Some(_)) => out.push(format!("write {} (the file there is kept as {}.nami-backup)", f.path, f.path)),
             (None, None) => out.push(format!("write {}", f.path)),
@@ -353,7 +364,12 @@ pub fn changes(root: &Path, var_dir: &Path, new: Option<&EtcState>) -> Vec<Strin
     let old = load(&state_file(var_dir));
     let files = new.map(|n| n.files.as_slice()).unwrap_or(&[]);
     let mut out: Vec<String> = old.keys().filter(|p| !files.iter().any(|f| &f.path == *p)).cloned().collect();
-    out.extend(files.iter().filter(|f| hash(&root.join(f.path.trim_start_matches('/'))).as_deref() != Some(f.hash.as_str())).map(|f| f.path.clone()));
+    for f in files {
+        let path = root.join(f.path.trim_start_matches('/'));
+        if !hash(&path).is_some_and(|h| f.matches(&path, &h)) {
+            out.push(f.path.clone());
+        }
+    }
     out
 }
 
@@ -412,10 +428,10 @@ pub fn run_changed(root: &Path, changed: &[String], new: Option<&EtcState>) -> V
     files.iter().filter(|f| !f.on_change.is_empty() && changed.contains(&f.path)).flat_map(|f| run_on_change(&f.path, &f.on_change)).collect()
 }
 
-pub fn status(root: &Path, var_dir: &Path) -> Vec<(String, bool)> {
-    load(&state_file(var_dir)).into_iter().map(|(p, h)| {
-        let now = hash(&root.join(p.trim_start_matches('/')));
-        (p, now.as_deref() != Some(h.as_str()))
+pub fn status(root: &Path, active: Option<&EtcState>) -> Vec<(String, bool)> {
+    active.into_iter().flat_map(|s| &s.files).map(|f| {
+        let path = root.join(f.path.trim_start_matches('/'));
+        (f.path.clone(), !hash(&path).is_some_and(|h| f.matches(&path, &h)))
     }).collect()
 }
 
@@ -683,7 +699,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&dest).unwrap(), "port = 1\n");
         assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o640);
         assert_eq!(fs::read_to_string(&backup).unwrap(), "theirs\n");
-        assert_eq!(status(&root, &var), vec![("/etc/myapp/app.conf".to_string(), false)]);
+        assert_eq!(status(&root, Some(&s1)), vec![("/etc/myapp/app.conf".to_string(), false)]);
         assert!(describe(&root, &var, Some(&s1)).is_empty());
         assert!(changes(&root, &var, Some(&s1)).is_empty());
 
@@ -696,7 +712,7 @@ mod tests {
 
         // Changed by hand, then the spec changes: the edit is moved aside.
         fs::write(&dest, "edited\n").unwrap();
-        assert_eq!(status(&root, &var), vec![("/etc/myapp/app.conf".to_string(), true)]);
+        assert_eq!(status(&root, Some(&s2)), vec![("/etc/myapp/app.conf".to_string(), true)]);
         activate(&root, &var, &b1, Some(&s1)).unwrap();
         assert_eq!(fs::read_to_string(root.join("etc/myapp/app.conf.nami-backup-1")).unwrap(), "edited\n");
         assert_eq!(fs::read_to_string(&dest).unwrap(), "port = 1\n");
@@ -707,7 +723,7 @@ mod tests {
         activate(&root, &var, &b1, None).unwrap();
         assert_eq!(fs::read_to_string(&dest).unwrap(), "theirs\n");
         assert!(!backup.exists());
-        assert!(status(&root, &var).is_empty());
+        assert!(load(&state_file(&var)).is_empty());
 
         // Managed again, edited, then unmanaged: the edit stays.
         activate(&root, &var, &b1, Some(&s1)).unwrap();
