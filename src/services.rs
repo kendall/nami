@@ -853,6 +853,11 @@ impl Plan {
         out.extend(self.stop.iter().map(|u| format!("stop {u}")));
         out.extend(self.write.iter().map(|f| format!("write {f}")));
         out.extend(self.delete.iter().map(|f| format!("delete {f}")));
+        for (link, _) in &self.link {
+            if let Some((_, unit)) = link.rsplit_once('/') && !self.start.iter().any(|s| s == unit) {
+                out.push(format!("enable {unit} ({link})"));
+            }
+        }
         out.extend(self.start.iter().map(|u| format!("start {u}")));
         out.extend(self.again.iter().map(|u| format!("restart {u} if it runs")));
         out.extend(self.restart.iter().map(|u| match self.because.get(u) {
@@ -1042,6 +1047,58 @@ impl Target {
         fs::read(&self.state_file).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default()
     }
 
+    // Compare managed copies and enable links with disk. Keep the original
+    // record for finish(): it determines ownership and which edits to back up.
+    fn repair_plan(&self, old: &Installed, new: &ServicesState, p: &mut Plan) {
+        for (file, wanted) in &new.files {
+            if old.files.get(file) == Some(wanted) && crate::etc::hash(&self.dir.join(file)).as_ref() != Some(wanted) {
+                p.write.push(file.clone());
+            }
+        }
+        let mut check = Vec::new();
+        for u in &new.units {
+            let Some(was) = old.units.get(&u.name) else { continue };
+            for (link, file) in links_of(u) {
+                if was.links.contains(&link) && fs::read_link(self.dir.join(&link)).ok() != Some(Path::new(&self.logical).join(&file)) {
+                    p.link.push((link, file));
+                }
+            }
+            let rewrite = u.files.iter().any(|f| p.write.contains(f));
+            if u.adds && rewrite && !p.again.contains(&u.name) {
+                p.again.push(u.name.clone());
+            }
+            if !u.enable || p.start.contains(&u.name) || p.restart.contains(&u.name) {
+                continue;
+            }
+            if rewrite {
+                p.restart.push(u.name.clone());
+            } else if self.live {
+                check.push(&u.name);
+            }
+        }
+        if !check.is_empty() {
+            self.plan_stopped(&check, p);
+        }
+    }
+
+    // One query for the whole profile. A finished oneshot is normally inactive.
+    fn plan_stopped(&self, names: &[&String], p: &mut Plan) {
+        let mut cmd = systemctl();
+        if self.user {
+            cmd.arg("--user");
+        }
+        let Ok(out) = cmd.args(["show", "--property=Id,ActiveState,Type"]).args(names).output() else { return };
+        for block in String::from_utf8_lossy(&out.stdout).split("\n\n") {
+            let field = |prefix: &str| block.lines().find_map(|line| line.strip_prefix(prefix));
+            if let Some(name) = field("Id=")
+                && names.iter().any(|n| *n == name)
+                && matches!(field("ActiveState="), Some("inactive" | "failed"))
+                && field("Type=") != Some("oneshot") {
+                p.start.push(name.to_string());
+            }
+        }
+    }
+
     fn systemctl(&self, args: &[&str]) -> Result<()> {
         let mut cmd = systemctl();
         if self.user {
@@ -1066,7 +1123,10 @@ pub struct Activation<'a> {
 impl<'a> Activation<'a> {
     pub fn new(target: Target, link_base: &Path, new: Option<&'a ServicesState>, etc_changed: &[String]) -> Activation<'a> {
         let old = target.installed();
-        let plan = plan(&old, new, etc_changed);
+        let mut plan = plan(&old, new, etc_changed);
+        if !target.launchd && let Some(new) = new {
+            target.repair_plan(&old, new, &mut plan);
+        }
         Activation { target, link_base: link_base.to_path_buf(), new, old, plan }
     }
 

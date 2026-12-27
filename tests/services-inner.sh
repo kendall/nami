@@ -80,6 +80,9 @@ check "status --json too" "nami status --json | grep -q '\"unit\":\"web.service\
 check "status lists the files" "nami status | grep -E '[0-9]+ files? in /etc'"
 
 echo "== repair services without changing the declaration"
+rm /etc/demo/settings.json
+repair_hash=$(nami apply --plan | awk '/^Plan / {print $NF}')
+check "the reviewed plan restores a deleted file" "nami apply --plan-hash '$repair_hash' && grep -q 8080 /etc/demo/settings.json"
 check "restart a stopped service" "systemctl stop web.service && nami apply && systemctl is-active web.service"
 check "restore a missing enable link" "systemctl disable web.service && nami apply && systemctl is-enabled web.service"
 check "plan a hand-edited unit" "echo '# drift' >> /etc/systemd/system/web.service && nami apply --plan | grep 'write /etc/systemd/system/web.service'"
@@ -151,7 +154,6 @@ system {
 }
 EOF
 check "apply (the file is as it was: no restart)" "nami apply >/tmp/apply.out 2>&1 && ! grep 'restarted web.service' /tmp/apply.out"
-echo "== change it: restarted"
 pid=$(systemctl show -p MainPID --value web.service)
 sed -i 's/port 8080/port 8082/' /etc/nami/system.nami
 check "dry run says why" "nami apply --dry-run | grep -x '  restart web.service (/etc/demo/settings.json changed)'"

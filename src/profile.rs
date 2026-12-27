@@ -387,7 +387,8 @@ impl<'a> Profiles<'a> {
             None => current.as_ref().map(|m| Extras { services: m.services.clone(), etc: m.etc.clone() }).unwrap_or_default(),
         };
         match &current {
-            Some(m) if m.packages == packages && m.caches == caches && m.home == home && m.services == services && m.etc == etc => {
+            Some(m) if m.packages == packages && m.caches == caches && m.home == home && m.services == services && m.etc == etc
+                && !self.needs_repair(m) => {
                 // Even so: a Mac app removed from Applications by hand comes back.
                 self.sync_mac_apps(m);
                 return Ok(None);
@@ -670,6 +671,18 @@ impl<'a> Profiles<'a> {
             return Some(crate::services::Target::system(root, &self.store.var_dir()));
         }
         std::env::var_os("HOME").map(|h| crate::services::Target::user(root, Path::new(&h)))
+    }
+
+    // A matching generation says nothing about copies under /etc or running units.
+    // Use the same checks as --plan before skipping activation.
+    fn needs_repair(&self, m: &Manifest) -> bool {
+        if self.system && m.etc.is_some() && !crate::etc::changes(self.store.root(), &self.store.var_dir(), m.etc.as_ref()).is_empty() {
+            return true;
+        }
+        let Some(units) = &m.services else { return false };
+        self.services_target().is_some_and(|target| {
+            !crate::services::Activation::new(target, Path::new(""), Some(units), &[]).plan.is_empty()
+        })
     }
 
     /// Units that go away stop first, while their files are still there, then the
@@ -1319,13 +1332,13 @@ mod tests {
         }
     }
 
-    fn check_file_drift(name: &str, change: impl FnOnce(&Path)) {
+    fn check_file_drift(name: &str, mode: u32, change: impl FnOnce(&Path)) {
         use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("nami-profile-drift-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let store = Store::open_direct(&root, false).unwrap();
         let profiles = Profiles::system(&store);
-        let files = serde_yaml::from_str(r#"/etc/test.conf: {content: original, mode: "0640"}"#).unwrap();
+        let files = serde_yaml::from_str(&format!(r#"/etc/test.conf: {{content: original, mode: "{mode:04o}"}}"#)).unwrap();
         let etc = crate::etc::build(&store, &files, &root).unwrap();
         let index = Index::from_json(&store, b"{}").unwrap();
         let apply = || profiles.commit_with(Some(&index), vec![], None, None, Some(Extras { services: None, etc: Some(etc.clone()) }), None).unwrap();
@@ -1333,31 +1346,38 @@ mod tests {
         apply();
         assert_eq!(apply(), None);
         change(&path);
+        assert_eq!(crate::etc::status(&root, Some(&etc)), [("/etc/test.conf".to_string(), true)]);
         assert_eq!(crate::etc::describe(&root, &store.var_dir(), Some(&etc)), ["update /etc/test.conf"]);
         apply();
         assert_eq!(fs::read_to_string(&path).unwrap(), "original");
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, mode);
         if name == "edit" {
             assert_eq!(fs::read_to_string(path.with_extension("conf.nami-backup")).unwrap(), "edited");
         }
         assert_eq!(apply(), None);
-        fs::remove_dir_all(root).unwrap();
+        crate::store::remove_tree(&root).unwrap();
     }
 
     #[test]
     fn reapply_repairs_content_drift() {
-        check_file_drift("edit", |path| fs::write(path, "edited").unwrap());
+        check_file_drift("edit", 0o640, |path| fs::write(path, "edited").unwrap());
     }
 
     #[test]
     fn reapply_repairs_missing_file_drift() {
-        check_file_drift("delete", |path| fs::remove_file(path).unwrap());
+        check_file_drift("delete", 0o640, |path| fs::remove_file(path).unwrap());
     }
 
     #[test]
     fn reapply_repairs_mode_drift() {
         use std::os::unix::fs::PermissionsExt;
-        check_file_drift("mode", |path| fs::set_permissions(path, fs::Permissions::from_mode(0o666)).unwrap());
+        check_file_drift("mode", 0o640, |path| fs::set_permissions(path, fs::Permissions::from_mode(0o666)).unwrap());
+    }
+
+    #[test]
+    fn reapply_repairs_executable_drift() {
+        use std::os::unix::fs::PermissionsExt;
+        check_file_drift("executable", 0o750, |path| fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap());
     }
 
     #[test]
