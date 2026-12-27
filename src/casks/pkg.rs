@@ -224,9 +224,26 @@ pub fn expand(pkg: &Path, into: &Path) -> Result<Shown> {
     Ok(describe(into))
 }
 
-pub fn check_signature(pkg: &Path) -> Option<String> {
-    let out = Command::new("/usr/sbin/pkgutil").arg("--check-signature").arg(pkg).stdin(Stdio::null()).output().ok()?;
-    signer(&String::from_utf8_lossy(&out.stdout))
+pub fn check_signature(pkg: &Path) -> Signed {
+    match Command::new("/usr/sbin/pkgutil").arg("--check-signature").arg(pkg).stdin(Stdio::null()).output() {
+        Ok(out) => read_signature(out.status.success(), &String::from_utf8_lossy(&out.stdout)),
+        Err(_) => Signed::default(),
+    }
+}
+
+/// An installer package's signature: whose, and whether it's Apple's own software.
+#[derive(Debug, Default, PartialEq)]
+pub struct Signed {
+    pub by: Option<String>,
+    pub apple: bool,
+}
+
+/// Apple's own packages have the status `signed Apple Software` (they aren't notarized). A
+/// developer's says `signed by a developer certificate issued by Apple ...`.
+fn read_signature(ok: bool, text: &str) -> Signed {
+    // (Its status line comes first; a package's name, before it, is on a line of its own in quotes.)
+    let status = text.lines().map(str::trim).find_map(|l| l.strip_prefix("Status:")).map(str::trim);
+    Signed { by: signer(text), apple: ok && status == Some("signed Apple Software") }
 }
 
 pub fn installed_ids() -> Result<BTreeSet<String>> {
@@ -325,7 +342,9 @@ pub fn remove(rec: &Record, root: bool) -> Result<()> {
             for d in &dirs {
                 let _ = std::fs::remove_dir(d);
             }
-            let _ = Command::new("/usr/sbin/pkgutil").arg("--forget").arg(&r.id).stdin(Stdio::null()).stdout(Stdio::null()).status();
+            gone(&files, on_disk)?;
+            let _ = Command::new("/usr/sbin/pkgutil").arg("--forget").arg(&r.id).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            say_kept(&r.id);
             continue;
         }
         let xargs = |cmd: &str, list: &[PathBuf]| -> Result<()> {
@@ -339,16 +358,38 @@ pub fn remove(rec: &Record, root: bool) -> Result<()> {
                 input.extend_from_slice(p.as_os_str().as_bytes());
                 input.push(0);
             }
-            child.stdin.take().context("sudo's input")?.write_all(&input)?;
+            crate::pipe::Stdin::of(&mut child).write_all(&input)?;
             child.wait()?;
             Ok(())
         };
         xargs("/bin/rm", &files)?;
         xargs("/bin/rmdir", &dirs)?;
-        let ok = Command::new("/usr/bin/sudo").args(["/usr/sbin/pkgutil", "--forget"]).arg(&r.id).stdout(Stdio::null()).status().is_ok_and(|s| s.success());
+        gone(&files, on_disk)?;
+        // Its own words are about the files of a receipt it can't find: `say_kept` has the fact.
+        let ok = Command::new("/usr/bin/sudo").args(["/usr/sbin/pkgutil", "--forget"]).arg(&r.id).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
         ensure!(ok, "couldn't forget the receipt {}", r.id);
+        say_kept(&r.id);
     }
     Ok(())
+}
+
+/// The files removed are gone (rm's own failures aren't seen above).
+fn gone(files: &[PathBuf], kind: impl Fn(&Path) -> Option<bool>) -> Result<()> {
+    let left: Vec<&PathBuf> = files.iter().filter(|f| kind(f).is_some()).collect();
+    match left.first() {
+        None => Ok(()),
+        Some(f) if left.len() == 1 => anyhow::bail!("{} is still there", f.display()),
+        Some(f) => anyhow::bail!("{} and {} more are still there", f.display(), left.len() - 1),
+    }
+}
+
+/// macOS has the receipts of Apple's own packages in /Library/Apple/System/Library/Receipts,
+/// which System Integrity Protection covers: `pkgutil --forget` succeeds and the receipt stays,
+/// for root too. It names files only, and installing the package again works.
+fn say_kept(id: &str) {
+    if installed_ids().is_ok_and(|ids| ids.contains(id)) {
+        crate::say!("macOS keeps the receipt {id}: System Integrity Protection covers the receipts of Apple's packages. The files it lists are removed.");
+    }
 }
 
 // ---------- Kept in step with the profile ----------
@@ -405,6 +446,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn files_still_there_are_said() {
+        let files: Vec<PathBuf> = ["/Library/Fonts/a.otf", "/Library/Fonts/b.otf", "/Library/Fonts/c.otf"].iter().map(PathBuf::from).collect();
+        assert!(gone(&files, |_| None).is_ok());
+        assert_eq!(gone(&files, |p| p.ends_with("b.otf").then_some(false)).unwrap_err().to_string(), "/Library/Fonts/b.otf is still there");
+        assert_eq!(gone(&files, |_| Some(false)).unwrap_err().to_string(), "/Library/Fonts/a.otf and 2 more are still there");
+    }
+
+    #[test]
     fn receipts_and_names() {
         assert!(valid_id("us.zoom.pkg.videomeeting") && valid_id("com.x-y_z+1"));
         assert!(!valid_id("-rf") && !valid_id("a b") && !valid_id("a/b") && !valid_id("") && !valid_id(".x"));
@@ -415,6 +464,14 @@ mod tests {
         let sig = "Package \"x.pkg\":\n   Status: signed by a developer certificate issued by Apple for distribution\n   Notarization: trusted by the Apple notary service\n   Certificate Chain:\n    1. Developer ID Installer: Zoom Video Communications, Inc. (BJ4HAAB9B3)\n       Expires: 2027\n    2. Developer ID Certification Authority\n";
         assert_eq!(signer(sig).as_deref(), Some("Developer ID Installer: Zoom Video Communications, Inc. (BJ4HAAB9B3)"));
         assert_eq!(signer("Package \"x.pkg\":\n   Status: no signature\n"), None);
+        let zoom = read_signature(true, sig);
+        assert!(zoom.by.is_some() && !zoom.apple);
+        let apples = "Package \"SF Mono Fonts.pkg\":\n   Status: signed Apple Software\n   Certificate Chain:\n    1. Software Update\n       Expires: 2029-04-14 21:28:23 +0000\n    2. Apple Software Update Certification Authority\n    3. Apple Root CA\n";
+        assert_eq!(read_signature(true, apples), Signed { by: Some("Software Update".into()), apple: true });
+        assert!(!read_signature(false, apples).apple);
+        // Neither a package's name nor another status says so.
+        assert!(!read_signature(true, "Package \"Status: signed Apple Software\":\n   Status: no signature\n").apple);
+        assert!(!read_signature(true, &apples.replace("signed Apple Software", "signed Apple Software (revoked)")).apple);
         let xml = r#"<?xml version="1.0"?><pkg-info format-version="2" xidentifier="no" identifier="us.zoom.pkg" install-location="/Applications" auth="root">"#;
         assert_eq!(attribute(xml, "pkg-info", "identifier").as_deref(), Some("us.zoom.pkg"));
         assert_eq!(attribute(xml, "pkg-info", "install-location").as_deref(), Some("/Applications"));

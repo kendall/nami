@@ -18,6 +18,7 @@ Documentation for nami on Linux and macOS. The same pages are at
 - [Secrets](secrets.md)
 - [Dotfiles and program settings](program-settings.md)
 - [Config repos and sets](config-repos.md)
+- [Deploy to servers](deploy.md)
 
 ## Build and ship
 
@@ -29,6 +30,7 @@ Documentation for nami on Linux and macOS. The same pages are at
 - [Programs from GitHub, GitLab and Forgejo releases](releases.md)
 - [Custom packages](packages.md)
 - [Ship your app](ship-your-app.md)
+- [Container images](images.md)
 - [Share builds](share-builds.md)
 
 ## More

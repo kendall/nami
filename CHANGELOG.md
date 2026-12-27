@@ -3,6 +3,10 @@
 What's new in each release of nami, newest first. Each version links to its
 full notes, the ones the nami app shows in Updates.
 
+## [0.47.0](docs/releases/0.47.0.md) · 2026-12-27
+
+Container images from a project file, and a config repository applied to several servers over SSH.
+
 ## [0.46.0](docs/releases/0.46.0.md) · 2026-12-27
 
 Lines for one system, processor or computer in a nami file, and packages from conda-forge and Swift repositories.

@@ -289,7 +289,7 @@ fn check_env_names(file: &Path, project: &Project) -> Result<()> {
     Ok(())
 }
 
-const BUILD_TOOLS: &[&str] = &[
+pub(crate) const BUILD_TOOLS: &[&str] = &[
     "gcc", "clang", "rustc", "cargo", "rustup", "go", "gnumake", "cmake", "meson", "ninja", "autoconf", "automake",
     "libtool", "pkg-config", "zig", "gfortran", "nasm", "yasm", "bazel", "scons", "gradle", "maven", "dotnet-sdk",
 ];
@@ -381,6 +381,16 @@ fn no_cache_has(store: &Store, index: &Index, name: &str, pinned: Option<&[Strin
 }
 
 pub fn prepare(store: &Store, profiles: &Profiles, file: &Path, locked: bool, upgrade: bool) -> Result<Env> {
+    prepare_for(store, profiles, file, locked, upgrade, false)
+}
+
+/// Only what `packages` lists, as nami.lock pins it (written where it isn't yet), and fetched. The
+/// services' packages are pinned but not fetched, no secret is opened, and there's no build environment.
+pub fn packages(store: &Store, profiles: &Profiles, file: &Path, locked: bool) -> Result<Vec<Entry>> {
+    Ok(prepare_for(store, profiles, file, locked, false, true)?.entries)
+}
+
+fn prepare_for(store: &Store, profiles: &Profiles, file: &Path, locked: bool, upgrade: bool, only_packages: bool) -> Result<Env> {
     let project = read(file)?;
     let dir = fs::canonicalize(file.parent().unwrap_or(Path::new(".")))?;
     let services = crate::up::resolve(&project.services, &dir).with_context(|| format!("in {}", file.display()))?;
@@ -572,11 +582,14 @@ pub fn prepare(store: &Store, profiles: &Profiles, file: &Path, locked: bool, up
         b.allow_unfree = project.unfree.unwrap_or(true);
         crate::replace::apply(&b, index, &dir, &plan, entries.iter_mut().map(|e| (e.attr.as_str(), &mut e.paths)).collect())?;
     }
+    if only_packages {
+        entries.truncate(project.packages.len()); // (The services' come after them.)
+    }
     let mut paths: Vec<String> = entries.iter().flat_map(|e| e.paths.clone()).collect();
     store.realise(&paths)?;
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     let mut from: BTreeMap<String, &str> = BTreeMap::new();
-    for s in &services {
+    for s in services.iter().filter(|_| !only_packages) {
         for (k, v) in &s.exports {
             if env.insert(k.clone(), v.clone()).is_some_and(|old| &old != v) && !project.env.contains_key(k) {
                 eprintln!("{k}: {} and {} both set it; {}'s is used (`{k}` in `environment` in {file_name} picks one)", from[k], s.name, s.name);
@@ -584,7 +597,7 @@ pub fn prepare(store: &Store, profiles: &Profiles, file: &Path, locked: bool, up
             from.insert(k.clone(), &s.name);
         }
     }
-    for (k, v) in &project.env {
+    for (k, v) in project.env.iter().filter(|_| !only_packages) {
         // (A secret is sealed here still, and is never read for variables.)
         let v = if crate::secrets::marked(v).is_some() { v.clone() } else { expand(v, |n| if n == "NAMI_PROJECT" { Some(dir.display().to_string()) } else if LISTS.contains(&n) { None } else { std::env::var(n).ok() }) };
         env.insert(k.clone(), v);
@@ -600,13 +613,14 @@ pub fn prepare(store: &Store, profiles: &Profiles, file: &Path, locked: bool, up
         }
         env.retain(|k, _| !secret_env.contains_key(k));
     }
-    let reason = develop_reason(&project, index.as_ref());
+    let reason = develop_reason(&project, index.as_ref()).filter(|_| !only_packages);
     if let Some(r) = reason.as_ref().filter(|_| project.develop.is_none()) {
         eprintln!("build environment on ({r}); `develop false` in {file_name} turns it off");
     }
+    let npm = crate::npm_global::for_project(store, &dir, &paths).filter(|_| !only_packages);
     let rc = if reason.is_some() {
         let index = index.as_ref().ok_or_else(|| anyhow!("no package catalog here yet; run `sudo nami update --from ...`"))?;
-        Some(develop_rc(store, index, &dir, &project, &env, &entries, &mut paths)?)
+        Some(develop_rc(store, index, &dir, &project, npm.as_deref(), &env, &entries, &mut paths)?)
     } else {
         None
     };
@@ -636,18 +650,21 @@ pub fn prepare(store: &Store, profiles: &Profiles, file: &Path, locked: bool, up
         lock::save(&lock_path, &new_lock)?;
         eprintln!("wrote {}", lock_path.display());
     }
-    profiles.register_project(&dir, &paths)?;
+    if !only_packages {
+        profiles.register_project(&dir, &paths)?;
+    }
 
     let secrets: Vec<(String, String)> = secret_env.clone().into_iter().collect();
     env.extend(secret_env);
-    let vars = env_vars(&dir, &paths, &env);
+    let vars = env_vars(&dir, &paths, npm.as_deref(), &env);
     let own = env.into_iter().collect();
     Ok(Env { dir, entries, vars, own, rc, services, secrets })
 }
 
 /// The stdenv setup nixpkgs builds run, with the project's packages as inputs.
 /// Returns the path of a bash script to source.
-fn develop_rc(store: &Store, index: &Index, dir: &Path, project: &Project, env: &BTreeMap<String, String>, entries: &[Entry], roots: &mut Vec<String>) -> Result<PathBuf> {
+#[allow(clippy::too_many_arguments)]
+fn develop_rc(store: &Store, index: &Index, dir: &Path, project: &Project, npm: Option<&Path>, env: &BTreeMap<String, String>, entries: &[Entry], roots: &mut Vec<String>) -> Result<PathBuf> {
     let out = |attr: &str, o: &str| index.get(attr).ok().and_then(|p| p.outputs.get(o).cloned().flatten());
     let stdenv = out("stdenv", "out").ok_or_else(|| anyhow!("the catalog has no stdenv"))?;
     let mut build_inputs = Vec::new();
@@ -697,6 +714,9 @@ fn develop_rc(store: &Store, index: &Index, dir: &Path, project: &Project, env: 
     // Back to an interactive shell: strict mode and exit trap off, your own
     // programs after the project's.
     rc += "set +eu; set +o pipefail; trap - EXIT; export PATH=\"$PATH:$_nami_path\"; unset _nami_path\n";
+    if let Some(n) = npm {
+        rc += &format!("export PATH={}:\"$PATH\"\n", quote(&n.display().to_string()));
+    }
     // The project is outside the store: the compiler mustn't skip its paths (-I ~/code/x).
     rc += "export NIX_ENFORCE_PURITY=0\n";
     for (k, v) in env {
@@ -760,7 +780,7 @@ fn source_setup() -> String {
 const LISTS: &[&str] = &["PATH", "XDG_DATA_DIRS", "MANPATH"];
 
 /// `$NAME` and `${NAME}` in a value, as `value_of` has them. One it hasn't stays as written.
-fn expand(text: &str, value_of: impl Fn(&str) -> Option<String>) -> String {
+pub(crate) fn expand(text: &str, value_of: impl Fn(&str) -> Option<String>) -> String {
     let (mut out, mut rest) = (String::new(), text);
     while let Some(at) = rest.find('$') {
         out += &rest[..at];
@@ -798,7 +818,7 @@ pub fn develop_vars(rc: &Path) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
-fn env_vars(dir: &Path, paths: &[String], env: &BTreeMap<String, String>) -> Vec<(String, String)> {
+fn env_vars(dir: &Path, paths: &[String], npm: Option<&Path>, env: &BTreeMap<String, String>) -> Vec<(String, String)> {
     let join = |sub: &str, existing: &str, fallback: &str| -> String {
         let mut parts: Vec<String> = paths.iter().map(|p| format!("{p}/{sub}")).filter(|p| Path::new(p).exists()).collect();
         let rest = std::env::var(existing).unwrap_or_else(|_| fallback.to_string());
@@ -808,7 +828,7 @@ fn env_vars(dir: &Path, paths: &[String], env: &BTreeMap<String, String>) -> Vec
         parts.join(":")
     };
     let mut vars = vec![
-        ("PATH".to_string(), join("bin", "PATH", "/usr/bin:/bin")),
+        ("PATH".to_string(), format!("{}{}", npm.map(|n| format!("{}:", n.display())).unwrap_or_default(), join("bin", "PATH", "/usr/bin:/bin"))),
         ("XDG_DATA_DIRS".to_string(), join("share", "XDG_DATA_DIRS", "/usr/local/share:/usr/share")),
         ("MANPATH".to_string(), join("share/man", "MANPATH", "")),
         ("NAMI_PROJECT".to_string(), dir.display().to_string()),
@@ -1376,7 +1396,7 @@ mod tests {
         ] {
             assert_eq!(super::expand(text, of), want, "{text}");
         }
-        let vars = super::env_vars(Path::new("/src/shop"), &[], &BTreeMap::from([("PATH".to_string(), "/mine:$PATH".to_string()), ("X".to_string(), "$PATH".to_string())]));
+        let vars = super::env_vars(Path::new("/src/shop"), &[], None, &BTreeMap::from([("PATH".to_string(), "/mine:$PATH".to_string()), ("X".to_string(), "$PATH".to_string())]));
         let last = |k: &str| vars.iter().rfind(|(n, _)| n == k).unwrap().1.clone();
         assert!(last("PATH").starts_with("/mine:/") && !last("PATH").contains('$'), "{}", last("PATH"));
         assert_eq!(last("X"), "$PATH", "a list is only its own");

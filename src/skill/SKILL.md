@@ -123,6 +123,17 @@ nami why ripgrep --json                                # the line that put it th
 
 `--plan-hash` fails with `plan_changed` when anything changed since the plan: the file, nami.lock, the catalog or what's installed. `changed` says what. Plan again and read it again. With `try-first true` in the rules for agents, an apply without a passing try fails with `needs_try`. Its fix runs the try.
 
+## Servers
+
+In a config repo, a folder at the top with a system.nami is a server, named as ssh reaches it. `nami deploy` applies the commit to them over ssh.
+
+```sh
+nami deploy --plan --json                # what would change on each server, and the hash of it all
+nami deploy status --json                # each server's commit, drift and failed units
+```
+
+You may plan and read the state. Deploying changes the servers for everyone on them: give the person the plan's summary and the command, `nami deploy --plan-hash <hash>`. It works for you only where every server's `/etc/nami/agents.nami` allows it (else `needs_person`). `lock_written` means nami.lock files were completed in the working tree: show the person the diff to commit. Never use `--install-nami`, and never change a server with ssh instead.
+
 ## Go back
 
 ```sh
@@ -143,6 +154,7 @@ nami config --file project.nami add packages protobuf
 nami check project.nami --json
 nami run -- protoc --version                                 # any command with the project's tools
 nami project tasks --json                                    # its tasks; `nami run <task>` runs one
+nami image --json --dry-run                                  # what a container image of it would have; without --dry-run it writes <project>.tar, --push sends it to a registry
 nami run --force build                                       # even if it's up to date (a task with `inputs` runs only when they changed)
 nami import .                                                # a mise.toml, .tool-versions or flake here -> project.nami; lists what isn't converted
 nami try --package cowsay cowsay hi                          # once, installing nothing

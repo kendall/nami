@@ -16,6 +16,8 @@ use anyhow::{Context, Result};
 use crate::config::UPDATE_TIMER;
 use crate::store::Store;
 
+/// (No environment of its own in it, nor in launchd's: an agent in one would hold the daily update to
+/// the rules for agents.)
 const SERVICE: &str = "nami-update.service";
 
 fn service_text(root: &Path) -> String {
@@ -254,6 +256,7 @@ pub fn set_up_as_file_says(root: &Path) -> Result<()> {
         return Ok(());
     }
     crate::mac_shells::mend_here(root);
+    crate::mac_certs::make_here(root);
     let text = std::fs::read_to_string(crate::config::system_file()).unwrap_or_default();
     let on = crate::config::updates_itself(&text);
     let changed = set_up(root, on)?;
