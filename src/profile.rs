@@ -621,7 +621,9 @@ impl<'a> Profiles<'a> {
                 crate::say!("warning: couldn't update app menu entries in {}: {e:#}", dest.display());
             }
         self.sync_mac_apps(&manifest);
-        if let Some(home_dir) = std::env::var_os("HOME") {
+        // Switching a system under NAMI_ROOT must never edit the caller's home.
+        if (!self.system || self.store.root() == Path::new("/"))
+            && let Some(home_dir) = std::env::var_os("HOME") {
             home::activate(Path::new(&home_dir), &self.dir.join(NAME).join(".home"), manifest.home.as_ref())?;
         }
         if !self.system {
