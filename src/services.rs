@@ -1479,6 +1479,35 @@ mod tests {
     }
 
     #[test]
+    fn plan_and_repair_unit_drift() {
+        let root = std::env::temp_dir().join(format!("nami-unit-drift-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let base = root.join("units");
+        fs::create_dir_all(&base).unwrap();
+        let src = base.join("a.service");
+        fs::write(&src, "wanted").unwrap();
+        let hash = crate::etc::hash(&src).unwrap();
+        let s = state(&[("a.service", &hash, true)]);
+        let target = || Target::system(&root, &root.join("var"));
+        let apply = || Activation::new(target(), &base, Some(&s), &[]);
+        apply().finish().unwrap();
+        assert!(apply().plan.is_empty());
+        let unit = target().dir.join("a.service");
+        let link = target().dir.join("multi-user.target.wants/a.service");
+        fs::write(&unit, "edited").unwrap();
+        fs::remove_file(&link).unwrap();
+        let repair = apply();
+        assert_eq!(repair.plan.write, ["a.service"]);
+        assert_eq!(repair.plan.restart, ["a.service"]);
+        assert_eq!(repair.plan.link.len(), 1);
+        repair.finish().unwrap();
+        assert_eq!(fs::read_to_string(&unit).unwrap(), "wanted");
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("/etc/systemd/system/a.service"));
+        assert!(apply().plan.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn activates_into_a_unit_dir() {
         let tmp = std::env::temp_dir().join(format!("nami-units-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);

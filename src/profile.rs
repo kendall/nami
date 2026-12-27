@@ -1319,6 +1319,47 @@ mod tests {
         }
     }
 
+    fn check_file_drift(name: &str, change: impl FnOnce(&Path)) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("nami-profile-drift-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = Store::open_direct(&root, false).unwrap();
+        let profiles = Profiles::system(&store);
+        let files = serde_yaml::from_str(r#"/etc/test.conf: {content: original, mode: "0640"}"#).unwrap();
+        let etc = crate::etc::build(&store, &files, &root).unwrap();
+        let index = Index::from_json(&store, b"{}").unwrap();
+        let apply = || profiles.commit_with(Some(&index), vec![], None, None, Some(Extras { services: None, etc: Some(etc.clone()) }), None).unwrap();
+        let path = root.join("etc/test.conf");
+        apply();
+        assert_eq!(apply(), None);
+        change(&path);
+        assert_eq!(crate::etc::describe(&root, &store.var_dir(), Some(&etc)), ["update /etc/test.conf"]);
+        apply();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+        if name == "edit" {
+            assert_eq!(fs::read_to_string(path.with_extension("conf.nami-backup")).unwrap(), "edited");
+        }
+        assert_eq!(apply(), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reapply_repairs_content_drift() {
+        check_file_drift("edit", |path| fs::write(path, "edited").unwrap());
+    }
+
+    #[test]
+    fn reapply_repairs_missing_file_drift() {
+        check_file_drift("delete", |path| fs::remove_file(path).unwrap());
+    }
+
+    #[test]
+    fn reapply_repairs_mode_drift() {
+        use std::os::unix::fs::PermissionsExt;
+        check_file_drift("mode", |path| fs::set_permissions(path, fs::Permissions::from_mode(0o666)).unwrap());
+    }
+
     #[test]
     fn the_system_file_isnt_in_the_steps_everyone_reads() {
         use std::os::unix::fs::PermissionsExt;
