@@ -388,7 +388,7 @@ impl<'a> Profiles<'a> {
         };
         match &current {
             Some(m) if m.packages == packages && m.caches == caches && m.home == home && m.services == services && m.etc == etc
-                && !self.files_need_repair(m) => {
+                && !self.needs_repair(m) => {
                 // Even so: a Mac app removed from Applications by hand comes back.
                 self.sync_mac_apps(m);
                 return Ok(None);
@@ -673,8 +673,16 @@ impl<'a> Profiles<'a> {
         std::env::var_os("HOME").map(|h| crate::services::Target::user(root, Path::new(&h)))
     }
 
-    fn files_need_repair(&self, m: &Manifest) -> bool {
-        self.system && m.etc.is_some() && !crate::etc::changes(self.store.root(), &self.store.var_dir(), m.etc.as_ref()).is_empty()
+    // A matching generation says nothing about copies under /etc or running units.
+    // Use the same checks as --plan before skipping activation.
+    fn needs_repair(&self, m: &Manifest) -> bool {
+        if self.system && m.etc.is_some() && !crate::etc::changes(self.store.root(), &self.store.var_dir(), m.etc.as_ref()).is_empty() {
+            return true;
+        }
+        let Some(units) = &m.services else { return false };
+        self.services_target().is_some_and(|target| {
+            !crate::services::Activation::new(target, Path::new(""), Some(units), &[]).plan.is_empty()
+        })
     }
 
     /// Units that go away stop first, while their files are still there, then the

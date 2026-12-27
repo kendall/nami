@@ -79,10 +79,14 @@ check "status shows it active" "nami status | grep 'web.service is running'"
 check "status --json too" "nami status --json | grep -q '\"unit\":\"web.service\"' && nami status --json | grep -q '\"state\":\"active\"'"
 check "status lists the files" "nami status | grep -E '[0-9]+ files? in /etc'"
 
-echo "== repair files without changing the declaration"
+echo "== repair services without changing the declaration"
 rm /etc/demo/settings.json
 repair_hash=$(nami apply --plan | awk '/^Plan / {print $NF}')
 check "the reviewed plan restores a deleted file" "nami apply --plan-hash '$repair_hash' && grep -q 8080 /etc/demo/settings.json"
+check "restart a stopped service" "systemctl stop web.service && nami apply && systemctl is-active web.service"
+check "restore a missing enable link" "systemctl disable web.service && nami apply && systemctl is-enabled web.service"
+check "plan a hand-edited unit" "echo '# drift' >> /etc/systemd/system/web.service && nami apply --plan | grep 'write /etc/systemd/system/web.service'"
+check "restore the unit and restart it" "nami apply && ! grep -q '^# drift' /etc/systemd/system/web.service && systemctl is-active web.service"
 
 echo "== change it: restarted"
 pid=$(systemctl show -p MainPID --value web.service)
