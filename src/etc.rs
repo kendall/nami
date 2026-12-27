@@ -496,7 +496,8 @@ pub fn place(src: &Path, dest: &Path, wanted: &str, recorded: Option<&str>, mode
         if recorded.is_some() && current.as_deref() == recorded {
             remove(dest)?; // ours, untouched
         } else {
-            let backup = free_backup(dest);
+            // The plain name is what was there before nami, which comes back when the file goes.
+            let backup = free_backup(dest, recorded.is_some());
             fs::rename(dest, &backup)?;
             let why = if recorded.is_some() { "it was changed by hand" } else { "it was there before" };
             said.push(format!("moved {} to {} ({why})", dest.display(), backup.display()));
@@ -559,9 +560,9 @@ fn backup_of(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn free_backup(dest: &Path) -> PathBuf {
+fn free_backup(dest: &Path, edited: bool) -> PathBuf {
     let first = backup_of(dest);
-    if first.symlink_metadata().is_err() {
+    if !edited && first.symlink_metadata().is_err() {
         return first;
     }
     (1..).map(|n| PathBuf::from(format!("{}-{n}", first.display()))).find(|p| p.symlink_metadata().is_err()).unwrap()

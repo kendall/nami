@@ -1055,7 +1055,6 @@ impl Target {
                 p.write.push(file.clone());
             }
         }
-        let mut check = Vec::new();
         for u in &new.units {
             let Some(was) = old.units.get(&u.name) else { continue };
             for (link, file) in links_of(u) {
@@ -1070,31 +1069,9 @@ impl Target {
             if !u.enable || p.start.contains(&u.name) || p.restart.contains(&u.name) {
                 continue;
             }
-            if rewrite {
-                p.restart.push(u.name.clone());
-            } else if self.live {
-                check.push(&u.name);
-            }
-        }
-        if !check.is_empty() {
-            self.plan_stopped(&check, p);
-        }
-    }
-
-    // One query for the whole profile. A finished oneshot is normally inactive.
-    fn plan_stopped(&self, names: &[&String], p: &mut Plan) {
-        let mut cmd = systemctl();
-        if self.user {
-            cmd.arg("--user");
-        }
-        let Ok(out) = cmd.args(["show", "--property=Id,ActiveState,Type"]).args(names).output() else { return };
-        for block in String::from_utf8_lossy(&out.stdout).split("\n\n") {
-            let field = |prefix: &str| block.lines().find_map(|line| line.strip_prefix(prefix));
-            if let Some(name) = field("Id=")
-                && names.iter().any(|n| *n == name)
-                && matches!(field("ActiveState="), Some("inactive" | "failed"))
-                && field("Type=") != Some("oneshot") {
-                p.start.push(name.to_string());
+            // One that was stopped by hand stays stopped: the daily update applies too.
+            if rewrite && !p.again.contains(&u.name) {
+                p.again.push(u.name.clone());
             }
         }
     }
@@ -1558,7 +1535,7 @@ mod tests {
         fs::remove_file(&link).unwrap();
         let repair = apply();
         assert_eq!(repair.plan.write, ["a.service"]);
-        assert_eq!(repair.plan.restart, ["a.service"]);
+        assert_eq!(repair.plan.again, ["a.service"]);
         assert_eq!(repair.plan.link.len(), 1);
         repair.finish().unwrap();
         assert_eq!(fs::read_to_string(&unit).unwrap(), "wanted");

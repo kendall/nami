@@ -1006,7 +1006,7 @@ fn check_packages_in(text: &str, packages: &[String], base: &Path, index: Option
             }
         } else if let Some(notice) = crate::build::old_output_spelling(p) {
             out.push(diag(line, Severity::Warning, notice, None));
-        } else if let Some(index) = index.filter(|i| !is_set(p, i))
+        } else if let Some(index) = index.filter(|i| !is_set(p, i) && !SET_ASIDE.with(|o| o.borrow().contains(plain)))
             && let Some(d) = check_name_in(index, p, line, casks) {
                 out.push(d);
             }
@@ -1015,18 +1015,28 @@ fn check_packages_in(text: &str, packages: &[String], base: &Path, index: Option
 
 /// A package no binary cache has: say now that it's built here, or left out, not halfway through.
 fn how_its_had(pkg: &crate::index::Package, p: &str, line: usize) -> Option<Diagnostic> {
-    // A Mac builds unfree packages alone; its catalog says exactly which aren't cached.
+    // A Mac's catalog says exactly which aren't cached, and which of those it can build.
     if crate::index::MAC {
-        return (!crate::casks::ready_built(pkg)).then(|| diag(line, Severity::Warning, format!("{p}: it'll be left out: it isn't ready-built for Mac"), Some(crate::casks::not_built_on_a_mac(p))));
+        return how_a_mac_has_it(pkg, p, line);
     }
     if pkg.cache.is_some() || !(pkg.unfree || pkg.uncached) {
         return None;
     }
     let why = if pkg.unfree { "it isn't free software, so no binary cache has it" } else { "no binary cache has nixpkgs' build of it" };
-    Some(match pkg.closure {
+    Some(match pkg.build_closure() {
         Some(_) => diag(line, Severity::Note, format!("{p}: built on this computer the first time ({why}): a few minutes or more"), None),
         None => diag(line, Severity::Warning, format!("{p}: {} can't be installed: {why}, and this catalog can't build it", crate::query::version_of(&pkg.name)), Some("nami keeps the version you have, or installs the newest one a cache has".into())),
     })
+}
+
+pub(super) fn how_a_mac_has_it(pkg: &crate::index::Package, p: &str, line: usize) -> Option<Diagnostic> {
+    if crate::casks::ready_built(pkg) {
+        None
+    } else if crate::casks::installable(pkg) {
+        Some(diag(line, Severity::Note, format!("{p}: built from source on this Mac (cache.nixos.org has no Mac build of it), which can take from minutes to hours"), None))
+    } else {
+        Some(diag(line, Severity::Warning, format!("{p}: it'll be left out: it isn't ready-built for Mac"), Some(crate::casks::not_built_on_a_mac(p))))
+    }
 }
 
 fn check_name(index: &Index, p: &str, line: usize) -> Option<Diagnostic> {

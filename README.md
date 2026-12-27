@@ -234,7 +234,7 @@ See [Ship your app](docs/guide/ship-your-app.md).
 
 nami is alpha software. Behaviour can change between releases.
 
-- macOS: unfree apps and tools from language registries are built locally. Desktop `settings`, Flathub and bundles are Linux only. The nami app is not notarized. See [Install on a Mac](docs/guide/install.md#install-on-a-mac).
+- macOS: your own packages, `extends`, unfree apps, tools from language registries and nixpkgs packages without a Mac build are built locally. Desktop `settings`, Flathub and bundles are Linux only. The nami app is not notarized. See [Install on a Mac](docs/guide/install.md#install-on-a-mac).
 - AUR packages build on x86_64 Linux only.
 - Windows is not supported.
 - `services` requires systemd. On Alpine and Void, packages and files work.
@@ -284,7 +284,7 @@ nami is its own package manager, written in Rust. nixpkgs is one of its sources:
 |---|---|
 | Prebuilt packages | Downloaded from cache.nixos.org |
 | Unfree packages, which the cache does not have | Built locally from nixpkgs' build definition |
-| `overrideAttrs`: patches, flags, source, dependencies | [`extends`](docs/guide/packages.md#change-a-nixpkgs-package) in a `package.nami`. On Linux x86_64, nami rebuilds that package and downloads its dependencies |
+| `overrideAttrs`: patches, flags, source, dependencies | [`extends`](docs/guide/packages.md#change-a-nixpkgs-package) in a `package.nami`. On x86_64 Linux and macOS, nami rebuilds that package and downloads its dependencies |
 | `override`: a package's function arguments, such as `withGTK3 = false` | Not supported: this requires evaluating the Nix expression |
 | Overlays that rebuild every dependent package | Not supported. [`replace`](docs/guide/packages.md#replace-a-library-everywhere) substitutes one library without rebuilding its dependents |
 | Building the whole dependency graph from source | Not supported |
