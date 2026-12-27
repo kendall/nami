@@ -49,7 +49,7 @@ user ada {
 - **Reproducibility:** `nami.lock` pins every package to an exact build.
 - **Verification:** downloads are checked against a signature or checksum.
 
-<img src="docs/readme/sources.png" width="100%" alt="Package sources. A user.nami imports ripgrep from nixpkgs, Spotify from flathub, visual-studio-code from cask, blueutil from formula, xcode from appstore, syncthing from github.com/ada/nami-packages, google-chrome from aur, ruff from pypi and zed from ./packages. Threads join each line to nami, and nami to its sources: nixpkgs (154,875 packages), Flathub (3,425 apps), Homebrew on a Mac (7,111 Mac apps), the App Store on a Mac, community packages (tested in CI), the AUR on Linux (built locally), language registries (PyPI, npm, crates.io and more), GitHub releases on Linux (latest release) and downloads (.deb, .rpm, AppImage).">
+<img src="docs/readme/sources.png" width="100%" alt="Package sources: nixpkgs, the AUR, Flathub, releases of GitHub, GitLab and Forgejo, language registries, Homebrew, the App Store and community packages.">
 
 ## Install
 
@@ -59,7 +59,7 @@ curl -fsSL https://namios.dev/install | sh
 
 Linux on x86_64 or ARM. macOS 14 (Sonoma) or later on Apple silicon or Intel. [Windows in WSL 2](docs/guide/install.md#install-on-windows-wsl-2). The [install script](docs/guide/install.md#read-the-script-first) verifies the download against signed checksums. nami is alpha software: `nami report` sends a problem report.
 
-<img src="docs/readme/distros.png" width="100%" alt="Tested on Ubuntu, Debian, Fedora, Arch, openSUSE, Alpine and Void, runs on NixOS, and on macOS.">
+<img src="docs/readme/distros.png" width="100%" alt="Tested on Ubuntu, Debian, Fedora, Arch, openSUSE, Alpine and Void. Runs on NixOS and macOS.">
 
 On a Linux desktop or a Mac, the script also installs the nami app. `sh -s -- --no-app` omits it. To remove the app: `nami remove --system nami-gui` on Linux, or move nami from Applications to the Trash on a Mac.
 
@@ -82,13 +82,21 @@ Open a new terminal after installing.
 
 Tools it replaces:
 
-<img src="docs/readme/replaces.png" width="100%" alt="Tools nami replaces. Package management: apt, dnf, pacman, Flatpak, Homebrew; nami install. Version pinning: PPAs, source builds; firefox 150. Toolchains: nvm, pyenv, rbenv, asdf, mise, devbox, direnv; project.nami. Development services: Docker Compose; nami up. Ephemeral tools: npx, pipx run, nix-shell -p; nami try. Dotfiles: chezmoi, GNU Stow, yadm; home/. Secrets: sops, agenix; secret. Provisioning: setup scripts, Ansible; nami sync. Distribution: AppImage, Snap, a package per distro; nami bundle.">
+| Task | Replaces | nami |
+|---|---|---|
+| Package management | apt, dnf, pacman, Flatpak, Homebrew | `nami install` |
+| Version pinning | PPAs, source builds | `firefox 150` |
+| Toolchains | nvm, pyenv, rbenv, asdf, mise, devbox, direnv | `project.nami` |
+| Development services | Docker Compose | `nami up` |
+| Ephemeral tools | npx, pipx run, nix-shell -p | `nami try` |
+| Dotfiles | chezmoi, GNU Stow, yadm | `home/` |
+| Secrets | sops, agenix | `secret` |
+| Computer setup | Setup scripts | `nami apply` |
+| Distribution | AppImage, Snap, a package per distribution | `nami bundle` |
 
 ## Declarative configuration
 
 `nami apply` installs what `user.nami` lists and removes what it does not list. Each apply creates a generation.
-
-<img src="docs/readme/flow.png" width="100%" alt="Configuration: ~/.config/nami/user.nami lists firefox, nodejs 22 and ripgrep. nami apply installs them in /nix, separate from apt and dnf. Generations 1 to 3; nami undo rolls back from 3 to 2.">
 
 In `user.nami`, an import binds each package name to its source, and `packages` lists what to install. `nami install` writes both.
 
@@ -131,8 +139,6 @@ Every install, removal, upgrade and apply creates a generation. A rollback switc
 ## Files and scope
 
 The file sets the scope. All three use the same language.
-
-<img src="docs/readme/files.png" width="100%" alt="File scopes. User: ~/.config/nami/user.nami, with firefox, ripgrep and an alias; nami apply. System: /etc/nami/system.nami, with htop from nixpkgs, google-chrome from the AUR and the service cups.socket; nami apply --system. Project: project.nami, with nodejs 22 and the tasks dev and test; nami shell.">
 
 | File | Scope |
 |---|---|
@@ -206,24 +212,13 @@ The nami app installs packages, edits the configuration, runs projects and rolls
   <img src="docs/readme/app.gif" width="100%" alt="The nami app on Apps, at Get Apps: today's app and popular apps. A search for krita finds Krita; Get installs it. History lists Installed Krita and the change before it, and Undo Last Change takes it back.">
 </p>
 
-Package search and installed packages:
+## namiOS
 
-<p>
-  <img src="docs/readme/app-apps.png" width="49%" alt="The nami app on Apps, at Get Apps: a search for 147,231 apps and tools, categories, today's app and popular apps.">
-  <img src="docs/readme/app-installed.png" width="49%" alt="The nami app on Apps, at Installed: everything up to date, the storage nami uses, and every installed app below, for you or the whole system.">
-</p>
-
-## Coming soon: namiOS
-
-<a href="https://namios.dev/namios?ref=github#join"><img src="docs/readme/namios.png" width="100%" alt="namiOS, coming soon: immutable, declarative, agent-first Linux. A Linux distribution built on nami. System, desktop and users are declared in one file. Join the namiOS Alpha."></a>
-
-An immutable, declarative Linux distribution built on nami. `system.nami` declares the whole system: users, desktop, settings and packages. Settings edits the same file. [namiOS](https://namios.dev/namios?ref=github) · [Join the alpha](https://namios.dev/namios?ref=github#join)
+An immutable, declarative Linux distribution built on nami. `system.nami` declares the whole system: users, desktop, settings and packages. Settings edits the same file. namiOS is alpha software. [Download](https://namios.dev/welcome) · [Documentation](https://namios.dev/docs/namios/system-nami) · [Source](https://github.com/shiolabs/namios)
 
 ## Single-file executables
 
 `nami bundle .` builds a Rust, Go, C/C++, Python, Node, Electron, Zig, Flutter or .NET project into one executable that includes its dependencies, down to glibc. Bundles install signed updates, verified against the publisher's key.
-
-<img src="docs/readme/bundle.png" width="100%" alt="Source in Rust, Go, C/C++, Python, Node, Electron, Zig, Flutter or .NET; nami bundle . builds one executable, myapp-x86_64, 25 MB, with all dependencies down to glibc; --test runs it on Ubuntu 20.04 and 24.04, Debian 12, Fedora, Arch, openSUSE Tumbleweed and Linux Mint. Signed updates. Runs without nami, Nix or root.">
 
 | Command | Description |
 |---|---|
@@ -269,7 +264,6 @@ Do not run a locally built nami with `sudo` on your own computer. Use a containe
 - [SECURITY.md](SECURITY.md): vulnerability reports and signing.
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 - Contact: hi@shiolabs.dev. [Privacy](https://namios.dev/privacy): nami sends no usage data.
-
 
 ## Properties
 
@@ -344,8 +338,6 @@ This removes nami, every package installed with it and the store, after a confir
 
 Nothing. nami is MIT-licensed and requires no account.
 </details>
-
-
 
 ---
 
