@@ -1544,7 +1544,7 @@ pub(crate) fn status(store: &Store, profiles: &Profiles, json: bool) -> Result<(
         "config": default_config(),
         "personal": personal_config(),
         "services": services_status(&profiles)?,
-        "files": if profiles.is_system() { etc::status(store.root(), &store.var_dir()) } else { Vec::new() }
+        "files": if profiles.is_system() { etc::status(store.root(), profiles.current()?.and_then(|m| m.etc).as_ref()) } else { Vec::new() }
             .into_iter().map(|(path, changed)| serde_json::json!({ "path": path, "changed": changed })).collect::<Vec<_>>(),
         "waiting": waiting_files(profiles),
         "outside": outside,
