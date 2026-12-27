@@ -84,10 +84,11 @@ fn check_once(file: &std::path::Path, text: &str, base: Option<PathBuf>, index: 
     diags.extend(config::secret_notes(&text, system));
     // Off namiOS, say what only namiOS acts on, except for another computer's folder in a config repo.
     let another = config::in_config_repo(&base) && std::fs::canonicalize(&base).ok().and_then(|b| b.file_name().map(|f| f.to_string_lossy().into_owned())) != config::hostname();
-    if system && !crate::nami_os::here() && (is_system_config(file) || !another) {
+    let here = !config::another_kind();
+    if system && here && !crate::nami_os::here() && (is_system_config(file) || !another) {
         diags.extend(config::not_on_this_distro(&text, crate::machine::distro_name().as_deref(), index));
     }
-    if is_system_config(file) {
+    if is_system_config(file) && here {
         let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
         diags.extend(hardware::unmatched(&hardware::sys_root(), &file).into_iter().map(|m| config::Diagnostic { line: 0, column: 0, severity: config::Severity::Note, message: m, hint: None }));
     }
@@ -253,8 +254,8 @@ fn check_can_be_had(store: &Store, lock: &lock::Lock, listed: &[String], file: &
 /// A person's apply: a settings file an installed program wrote as a file of its own moves
 /// into home/ and is linked on this apply (unless `keep-settings: false`), and the repo's git
 /// seals the secrets of home/'s files.
-fn keep_settings(config: Config, file: &std::path::Path, text: &str, base: &std::path::Path) -> Result<Config> {
-    let Some(home_dir) = std::env::var_os("HOME").map(PathBuf::from) else { return Ok(config) };
+fn keep_settings(config: Config, file: &std::path::Path, text: &str, base: &std::path::Path) -> Result<(Config, bool)> {
+    let Some(home_dir) = std::env::var_os("HOME").map(PathBuf::from) else { return Ok((config, false)) };
     let (own, shared) = crate::dotfiles::home_dirs(file);
     for dir in shared.iter().chain([&own]).filter(|d| d.is_dir()) {
         if let Err(e) = crate::home_secrets::guard_repo(dir) {
@@ -262,19 +263,19 @@ fn keep_settings(config: Config, file: &std::path::Path, text: &str, base: &std:
         }
     }
     if config.home.as_ref().and_then(|h| h.keep_settings) == Some(false) {
-        return Ok(config);
+        return Ok((config, false));
     }
     match crate::home_keep::auto_keep(&home_dir, file, &config.packages, &crate::dotfiles::home_dir_for(file, false)) {
         Ok(moved) if !moved.is_empty() => {
             if let Some(dir) = shared.as_ref().filter(|d| d.is_dir()).or(Some(&own)).filter(|d| d.is_dir()) {
                 let _ = crate::home_secrets::guard_repo(dir);
             }
-            config::load_text(text, &file.display().to_string(), base)
+            Ok((config::load_text(text, &file.display().to_string(), base)?, true))
         }
-        Ok(_) => Ok(config),
+        Ok(_) => Ok((config, false)),
         Err(e) => {
             eprintln!("{}", style::err().dim(&format!("programs' settings files: {e:#}")));
-            Ok(config)
+            Ok((config, false))
         }
     }
 }
@@ -420,7 +421,7 @@ fn apply_config_as(store: &Store, profiles: &Profiles, file: &std::path::Path, l
     // Lint first: better to say what's wrong than to fail halfway.
     let tier = if profiles.is_system() { config::Tier::System } else { config::Tier::User };
     let lock_path = lock::path_for(file);
-    let old_lock = lock::load(&lock_path)?;
+    let mut old_lock = lock::load(&lock_path)?;
     // Your own file: its lock has the downloads you installed too.
     let mine = !profiles.is_system() && !profile::is_root() && same_file(file, &personal_config());
     // A name the catalog no longer has is left out, loudly, so a setup from a years-old repo
@@ -461,9 +462,14 @@ fn apply_config_as(store: &Store, profiles: &Profiles, file: &std::path::Path, l
         return Err(errors::reasoned(errors::Code::InvalidFile, "invalid_file", format!("{} has {} problem(s); nothing was changed", file.display(), problems.len()), format!("`nami check {} --json` lists them, by line.", file.display()), data));
     }
     // An agent's change: only what its rules allow, before anything changes (crate::agents).
-    crate::agents::check_change(tier == config::Tier::System, || crate::agents::change_in(profiles, file, &text, &base, index.as_ref()))?;
+    crate::agents::check_change(tier == config::Tier::System, || crate::agents::change_in(profiles, file, None, &text, &base, index.as_ref()))?;
+    // What it all says as it's applied, kept with the change: its sets may change after.
+    let mut read = if dry_run { None } else { crate::agents::Read::of(&text, &shown_file, &base).ok() };
     let (loaded, sources) = if planning { crate::flat::recorded(|| config::load_text(&text, &shown_file, &base)) } else { (config::load_text(&text, &shown_file, &base), Vec::new()) };
     let mut config: Config = loaded?;
+    // What its `on` blocks have for other computers keeps its pins in nami.lock.
+    let others = config::elsewhere(&text, &shown_file, &base, false);
+    old_lock.without_others(&others, &config.packages.iter().cloned().chain(services::parse_all(&config.services).map(|l| services::packages(&l)).unwrap_or_default()).collect());
     for (path, package) in crate::dotfiles::waiting() {
         eprintln!("{}: leaving out {path} while {package} isn't installed", file.display());
     }
@@ -474,7 +480,12 @@ fn apply_config_as(store: &Store, profiles: &Profiles, file: &std::path::Path, l
         {
             eprintln!("{}", style::err().dim(&format!("your linked settings files: {e:#}")));
         }
-        config = keep_settings(config, file, &text, &base)?;
+        let (kept, moved) = keep_settings(config, file, &text, &base)?;
+        config = kept;
+        if moved {
+            read = crate::agents::Read::of(&text, &shown_file, &base).ok();
+            config = config::load_text(&text, &shown_file, &base)?;
+        }
     }
     // keep: copies of what's from outside nixpkgs, taken before the websites and added to.
     crate::keep::set_current(config.keep.as_deref().map(|k| crate::keep::Keep::open(k, &base)).transpose().with_context(|| format!("{}: keep:", file.display()))?);
@@ -607,6 +618,7 @@ fn apply_config_as(store: &Store, profiles: &Profiles, file: &std::path::Path, l
     };
     let mut followed_now = std::collections::BTreeMap::new();
     let mut releases_now = std::collections::BTreeMap::new();
+    let mut conda_now = std::collections::BTreeMap::new();
     let mut downloads_now: std::collections::BTreeMap<String, Vec<lock::Download>> = std::collections::BTreeMap::new();
     let from_flathub: Vec<String> = config.packages.iter().filter_map(|p| flathub::id(p)).map(String::from).collect();
     anyhow::ensure!(
@@ -717,6 +729,17 @@ fn apply_config_as(store: &Store, profiles: &Profiles, file: &std::path::Path, l
             wanted.push(entry);
             continue;
         }
+        if crate::conda::is_conda(name) {
+            // The packages nami.lock has for this kind of computer, or the newest that fit together.
+            let got = crate::conda::install(&builder_for, &need_index, &store, name, &old_lock, locked, upgrade)?;
+            if let Some(p) = got.pin {
+                conda_now.insert(name.clone(), p);
+            }
+            locked_now.insert(name.clone(), got.locked);
+            record_downloads(&mut downloads_now, name, &got.entry.paths, &old_lock);
+            wanted.push(got.entry);
+            continue;
+        }
         if crate::releases::is_release(name) && !crate::releases::was_a_package(old_lock.packages.get(name)) {
             // The release nami.lock has, with its file for this kind of computer.
             let got = crate::releases::install(&builder_for, &need_index, &store, name, &old_lock, locked, upgrade)?;
@@ -817,7 +840,7 @@ fn apply_config_as(store: &Store, profiles: &Profiles, file: &std::path::Path, l
         // out would hide that.
         let mut keep = Vec::with_capacity(wanted.len());
         for e in &mut wanted {
-            let from_catalog = !Builder::is_recipe(&e.attr) && !ops::is_remote(&e.attr) && !crate::aur::is_aur(&e.attr) && !crate::langs::is_lang(&e.attr) && !crate::releases::is_release(&e.attr);
+            let from_catalog = !Builder::is_recipe(&e.attr) && !ops::is_remote(&e.attr) && !crate::aur::is_aur(&e.attr) && !crate::langs::is_lang(&e.attr) && !crate::releases::is_release(&e.attr) && !crate::conda::is_conda(&e.attr);
             let buildable = index.get(&e.attr).is_ok_and(|p| p.build_closure().is_some());
             let mut ok = !from_catalog || buildable;
             if !ok {
@@ -994,7 +1017,7 @@ fn apply_config_as(store: &Store, profiles: &Profiles, file: &std::path::Path, l
 
     let now = lock::load(&lock_path)?;
     let opened_now = if mine { crate::keep::opened_now(&now.opened, &foreign::records(&foreign::Places::here())) } else { old_lock.opened.clone() };
-    let new_lock = lock::Lock {
+    let mut new_lock = lock::Lock {
         version: 1,
         catalog: if upgrade || old_lock.catalog.is_none() { lock::catalog(&store.var_dir()) } else { old_lock.catalog.clone() },
         packages: locked_now,
@@ -1007,9 +1030,11 @@ fn apply_config_as(store: &Store, profiles: &Profiles, file: &std::path::Path, l
         downloads: downloads_now,
         opened: opened_now,
         releases: releases_now,
+        conda: conda_now,
         elsewhere: old_lock.elsewhere.clone(),
         first: old_lock.first.clone(),
     };
+    new_lock.keep_others(&old_lock, &others);
     if locked {
         anyhow::ensure!(new_lock.packages == old_lock.packages, "nami.lock would change; apply without --locked");
     } else if new_lock != old_lock {
@@ -1023,6 +1048,7 @@ fn apply_config_as(store: &Store, profiles: &Profiles, file: &std::path::Path, l
         file: abs.display().to_string(),
         text: text.clone(),
         lock: std::fs::read_to_string(&lock_path).ok(),
+        read,
     })?;
     // Steps from before a person's file was kept theirs alone move there now; the computer's
     // move as it updates or starts.
@@ -1433,13 +1459,22 @@ pub(crate) fn applied_file(file: &std::path::Path, profiles: &Profiles) -> Strin
     }
 }
 
-pub(crate) fn check(root: &std::path::Path, file: Option<PathBuf>, base: Option<PathBuf>, json: bool) -> Result<()> {
+pub(crate) fn check(root: &std::path::Path, file: Option<PathBuf>, base: Option<PathBuf>, computer: Option<crate::lang::Facts>, json: bool) -> Result<()> {
     let nearest = file.is_none().then(|| std::env::current_dir().ok().and_then(|d| check_default(&d))).flatten();
     if let (Some(f), false) = (&nearest, json) {
         eprintln!("{}", style::err().dim(&format!("checking {}, the nearest project's file", f.display())));
     }
     let file = file.or(nearest).unwrap_or_else(default_config);
-    let index = Store::open_direct_readonly(&root).ok().and_then(|s| Index::load(&s).ok());
+    let store = Store::open_direct_readonly(&root).ok();
+    let index = match &computer {
+        // Another's: with the catalog of its kind.
+        Some(f) => {
+            f.clone().everywhere();
+            let found = store.as_ref().ok_or_else(|| anyhow::anyhow!("no package catalog here yet")).and_then(|s| crate::cmd::plan_for::catalog(s, f));
+            found.map_err(|e| eprintln!("{}", style::err().line(&format!("warning: no catalog for {f} ({e:#}): the names of nixpkgs' packages aren't checked")))).ok()
+        }
+        None => store.and_then(|s| Index::load(&s).ok()),
+    };
     // A config repo: each computer's files; a computer's folder: its
     // system.nami and each person's <login>/user.nami.
     let both = |d: &std::path::Path| -> Vec<PathBuf> { std::iter::once(oldnames::find_in(d, config::SYSTEM_FILE)).chain(config::people(d).iter().map(|p| config::person_file(d, p))).collect() };
@@ -1479,7 +1514,7 @@ pub(crate) fn check(root: &std::path::Path, file: Option<PathBuf>, base: Option<
             println!("{}", d.shown(&file.display().to_string(), paint));
         }
         if diags.iter().all(|d| d.severity == config::Severity::Note) {
-            println!("{}", paint.line(&format!("✓ No problems in {}", file.display())));
+            println!("{}", paint.line(&format!("✓ No problems in {}{}", file.display(), computer.as_ref().map(|f| format!(" on {f}")).unwrap_or_default())));
         }
     }
     if json {
@@ -1568,6 +1603,7 @@ pub(crate) fn apply(store: &Store, profiles: &Profiles, file: Option<PathBuf>, l
                     anyhow::bail!("{} and {} (your config repo's) both changed since the last apply: make them the same, then apply", system_config().display(), r.display());
                 } else {
                     eprintln!("system.nami: {} (your config repo's)", r.display());
+                    crate::cmd::setup::agent_may_use(store, profiles, &r)?;
                     system_use(r.parent().unwrap())?
                 }
             }

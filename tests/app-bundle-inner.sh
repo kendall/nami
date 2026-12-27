@@ -24,6 +24,10 @@ cli() {
   if [ -e /b/bash-from-ubuntu-x86_64 ]; then
     check "Ubuntu's bash, bundled, runs here" "/b/bash-from-ubuntu-x86_64 -c 'echo \$BASH_VERSION' | grep -q '^5'"
   fi
+  if [ -e /b/hello-cpp-x86_64 ]; then
+    # (Built with Ubuntu's g++: libstdc++ and libgcc_s are nixpkgs' libgcc.lib.)
+    check "a C++ program built elsewhere, bundled, runs here" "/b/hello-cpp-x86_64 | grep -qx 'cpp 3'"
+  fi
   check "it says what it is" "/b/jq-x86_64 --nami-bundle-info | grep -q '^hash: '"
   check "it checks out against its hash" "/b/jq-x86_64 --nami-bundle-verify"
   # (A byte changed: X, or Y where it is an X already.)
@@ -52,7 +56,7 @@ shared() {
 
 cli_user() {
   check "someone without a home: jq runs" "echo '[1,2]' | /b/jq-x86_64 -c 'length' | grep -qx 2"
-  check "unpacked under /tmp, theirs" "test -O /tmp/nami-bundle-\$(id -u)"
+  check "unpacked under /tmp, theirs" "test -O /tmp/tray-bundle-\$(id -u)"
   check "curl runs" "/b/curl-x86_64 --version >/dev/null"
 }
 

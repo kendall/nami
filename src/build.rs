@@ -40,6 +40,14 @@ pub fn split_output<'a>(index: &Index, dep: &'a str) -> (&'a str, Option<&'a str
     }
 }
 
+/// Where the libraries of a package are, by the name a nami file lists it: of `libgcc.lib` that
+/// output, else its lib output, else the main one. None: the catalog hasn't it.
+pub fn library_output(index: &Index, dep: &str) -> Option<String> {
+    let (attr, output) = split_output(index, dep);
+    let pkg = index.get(attr).ok()?;
+    output.into_iter().chain(["lib", "out"]).find_map(|o| pkg.outputs.get(o).cloned().flatten())
+}
+
 pub fn old_output_spelling(dep: &str) -> Option<String> {
     let (attr, output) = dep.split_once('^')?;
     Some(format!("{dep}: an output is written with a dot now, {attr}.{output} (the ^ spelling still works until nami 1.0)"))
@@ -64,6 +72,16 @@ pub const FORKED_FROM: &str = "forked-from";
 
 /// How it's built (None: it's the catalog's package of its name) and its setup.
 pub fn split_package(text: &str) -> Result<(Option<serde_yaml::Mapping>, serde_yaml::Mapping)> {
+    // (Its `on` blocks for other computers have to be right too.)
+    for f in crate::lang::other_computers(text) {
+        if let Some(recipe) = f.clone().within(|| split_here(text))?.0 {
+            serde_yaml::from_value::<Recipe>(serde_yaml::Value::Mapping(recipe)).map_err(|e| anyhow!("on {f}: {e}"))?;
+        }
+    }
+    split_here(text)
+}
+
+fn split_here(text: &str) -> Result<(Option<serde_yaml::Mapping>, serde_yaml::Mapping)> {
     crate::lang::ours_are(crate::new::is_package, crate::new::sets_up, crate::new::in_nixpkgs);
     let mut value: serde_yaml::Value = crate::yaml_text::from_str(text)?;
     crate::config::modern_quietly(&mut value, "package.nami")?;
@@ -2316,6 +2334,9 @@ mod tests {
         let store = Store::open_direct_readonly(&tmp).unwrap();
         let index = Index::load(&store).unwrap();
         assert_eq!(split_output(&index, "libgcc.lib"), ("libgcc", Some("lib")));
+        // (What `nami bundle` asks for a C++ program's libstdc++.)
+        assert!(library_output(&index, "libgcc.lib").is_some_and(|p| p == library_output(&index, "libgcc").unwrap()));
+        assert_eq!(library_output(&index, "nowhere.lib"), None);
         assert_eq!(split_output(&index, "libgcc^lib"), ("libgcc", Some("lib")));
         assert_eq!(split_output(&index, "libgcc"), ("libgcc", None));
         assert_eq!(split_output(&index, "nerd-fonts.jetbrains-mono"), ("nerd-fonts.jetbrains-mono", None));

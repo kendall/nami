@@ -110,6 +110,13 @@ make_bundles() {
     t sdl-slim /tmp/sdl-demo --exclude zenity --exclude gtk+3 --exclude gst- --exclude gstreamer --exclude ffmpeg -o sdl-demo-slim-x86_64
     # A program made for Ubuntu (from this container): glibc and libraries from nixpkgs instead.
     t foreign /usr/bin/bash -o bash-from-ubuntu-x86_64
+    # A C++ one, made with this container'"'"'s g++: libstdc++ is an output of a package (libgcc.lib).
+    case " ${ONLY:-cpp} " in *" cpp "*)
+      { apt-get update && apt-get install -y --no-install-recommends g++; } >/dev/null 2>&1
+      printf "#include <iostream>\n#include <vector>\nint main(){std::vector<int> v{1,2,3};std::cout<<\"cpp \"<<v.size()<<std::endl;}\n" > /tmp/a.cc
+      g++ -O2 /tmp/a.cc -o /tmp/hello-cpp
+    esac
+    t cpp /tmp/hello-cpp -o hello-cpp-x86_64
     # Sandboxed (bubblewrap where the distro has it): without the network, with it, with Documents.
     t sandbox jq --sandbox -o jq-sandboxed-x86_64
     t sandbox-curl curl --sandbox -o curl-nonet-x86_64

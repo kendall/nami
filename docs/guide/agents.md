@@ -105,12 +105,22 @@ Values of `allow`:
 | `setuid` | Adding a program that runs as root for any user who starts it. |
 | `login` | Changing login (PAM) rules. |
 
-Values of `sources`: `nixpkgs`, `flathub`, `cask`, `formula`, `appstore`, `aur`, `github` (releases, and packages in a GitHub repository, including community packages), `gitlab`, `forgejo`, `folder` (a local package folder), `bundle`, and each registry (`pypi`, `npm`, `crates` and the others).
+Values of `sources`: `nixpkgs`, `flathub`, `cask`, `formula`, `appstore`, `aur`, `github` (releases, and packages in a GitHub repository, including community packages), `gitlab`, `forgejo`, `conda`, `folder` (a local package folder), `bundle`, and each registry (`pypi`, `npm`, `crates`, `swift` and the others).
 
 | File | Owner | Applies to |
 |---|---|---|
 | `~/.config/nami/agents.nami` | You | Your `user.nami`. |
 | `/etc/nami/agents.nami` | Administrators | `system.nami`, and the `user.nami` of any account without its own `agents.nami`. |
+
+nami compares the whole setup with the one last applied. The rules therefore also cover:
+
+- the [sets](config-repos.md#share-what-your-computers-have-in-common) a file lists, in any folder, and the sets they list
+- a remote set or package that is pinned to another commit
+- [`on` blocks](language.md#conditions) for other computers
+- the files of a package folder that is built (`install` from the source `folder`), and files copied with `source` (`files`)
+- commands that write `system.nami` or its packages without applying them, such as `nami config --system`
+
+If a change made by nami 0.46 or older is in use and one of these files was edited since, everything in the setup counts as changed for the next apply by an agent. An apply by a person resolves this.
 
 With neither file, the defaults apply: an agent may change `user.nami` from the five default sources. It may not change `system.nami` or add services, setuid programs, login rules or unfree software. `nami check ~/.config/nami/agents.nami` reports errors by line.
 

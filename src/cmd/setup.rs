@@ -223,10 +223,24 @@ pub(crate) fn repo_system_file() -> Option<PathBuf> {
     std::fs::symlink_metadata(&file).ok().filter(|m| m.is_file()).map(|_| file)
 }
 
+/// Before a config repo's files become the computer's: an agent's rules allow what they change. (Once
+/// they're copied, the next apply, anyone's, would make the change.)
+pub(crate) fn agent_may_use(store: &Store, profiles: &Profiles, file: &std::path::Path) -> Result<()> {
+    crate::agents::check_change(true, || {
+        let text = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+        crate::agents::change_in(profiles, file, Some(&system_config()), &text, &base_of(file), crate::index::Index::load(store).ok().as_ref())
+    })
+}
+
 pub(crate) fn system_use_command(store: &Store, profiles: &Profiles, from: PathBuf, locked: bool, upgrade: bool, dry_run: bool) -> Result<()> {
     anyhow::ensure!(profile::is_root(), "this runs as root (through the daemon)");
     // A dry run applies the repo's file where it is: /etc/nami stays.
-    let file = if dry_run { oldnames::find_in(&from, config::SYSTEM_FILE) } else { system_use(&from)? };
+    let file = if dry_run {
+        oldnames::find_in(&from, config::SYSTEM_FILE)
+    } else {
+        agent_may_use(store, profiles, &oldnames::find_in(&from, config::SYSTEM_FILE))?;
+        system_use(&from)?
+    };
     apply_config_with(&store, &profiles, &file, locked, upgrade, dry_run)?;
     Ok(())
 }

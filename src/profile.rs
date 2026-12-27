@@ -86,6 +86,10 @@ pub struct ConfigSnapshot {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock: Option<String>,
+    /// What it said with every set and package it lists: what an agent's next change is told from.
+    /// None in older generations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<crate::agents::Read>,
 }
 
 /// Which generations `prune` deletes. The active one is always kept; a
@@ -1391,7 +1395,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("nami-profile-snapshot-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let store = Store::open_direct(&root, false).unwrap();
-        let snap = ConfigSnapshot { file: "/etc/nami/system.nami".into(), text: "users:\n  ann:\n    password: secret-hash\n".into(), lock: None };
+        let snap = ConfigSnapshot { file: "/etc/nami/system.nami".into(), text: "users:\n  ann:\n    password: secret-hash\n".into(), lock: None, read: None };
         let m = |config: Option<ConfigSnapshot>| Manifest { generation: 1, created: 0, packages: Vec::new(), runtime: Vec::new(), caches: Vec::new(), graphics: false, home: None, services: None, etc: None, config, start: false, from: None, by: None };
         let system = Profiles::system(&store);
         fs::create_dir_all(&system.dir).unwrap();
@@ -1410,7 +1414,7 @@ mod tests {
         assert_eq!(system.manifest(1).unwrap().config, None);
         let mine = Profiles::user(&store, "ann");
         fs::create_dir_all(&mine.dir).unwrap();
-        let theirs = ConfigSnapshot { file: "/home/ann/user.nami".into(), text: "env:\n  DIARY: private\n".into(), lock: None };
+        let theirs = ConfigSnapshot { file: "/home/ann/user.nami".into(), text: "env:\n  DIARY: private\n".into(), lock: None, read: None };
         mine.write_manifest(1, &m(Some(theirs.clone()))).unwrap();
         assert!(!fs::read_to_string(mine.dir.join("default-1.json")).unwrap().contains("DIARY"));
         assert_eq!(fs::metadata(mine.dir.join("default-1.config.json")).unwrap().permissions().mode() & 0o777, 0o600);

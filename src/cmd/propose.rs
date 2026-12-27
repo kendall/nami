@@ -146,6 +146,7 @@ pub(crate) fn proposals_command(root: &std::path::Path, command: ProposalsComman
             }
         }
         ProposalsCommand::Reject { id } => {
+            crate::agents::may_write_system()?;
             let p = proposals::decide(&dir, &id, proposals::Status::Rejected, Some("Not allowed: system.nami wasn't changed.".into()))?;
             eprintln!("{}", style::err().line(&format!("✓ Proposal {} discarded · {} is told it wasn't allowed", p.id, p.by)));
         }
@@ -158,6 +159,7 @@ pub(crate) fn proposals_command(root: &std::path::Path, command: ProposalsComman
 /// Approve proposal `id`: an administrator's password, then system.nami as the proposal
 /// makes it, then applied.
 fn apply_proposal(root: &std::path::Path, dir: &std::path::Path, id: &str, expect: Option<&str>) -> Result<()> {
+    crate::agents::may_write_system()?;
     let p = proposals::load(dir, id)?;
     let (file, text) = system_text()?;
     anyhow::ensure!(is_system_config(std::path::Path::new(&p.file)), "proposal {id} is for {}, not this computer's file", p.file);

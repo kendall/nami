@@ -20,6 +20,12 @@ pub struct Line {
     pub file: String,
     pub line: usize,
     pub text: String,
+    /// The `on` block it's in: `on macos`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    /// That block is for other computers than this one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub elsewhere: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -65,8 +71,8 @@ fn names_it(entry: &str, what: &str) -> bool {
     if folder {
         return e.trim_end_matches('/').rsplit('/').next() == Some(w);
     }
-    // (And bat for github:sharkdp/bat, by its repository's name.)
-    !w.contains(':') && (e.split_once(':').is_some_and(|(_, rest)| rest == w) || crate::releases::parse(e).is_some_and(|a| a.name() == w || a.repo == w))
+    // (And bat for github:sharkdp/bat, by its repository's name; swiftformat for a Swift package's.)
+    !w.contains(':') && (e.split_once(':').is_some_and(|(_, rest)| rest == w) || crate::releases::parse(e).is_some_and(|a| a.name() == w || a.repo == w) || crate::langs::parse(e).is_some_and(|s| s.short().eq_ignore_ascii_case(w)))
 }
 
 /// A line without its comment.
@@ -126,7 +132,9 @@ fn items_under(text: &str, section: &str, groups: bool) -> Vec<(String, usize, S
             .filter(|(p, _, _)| p.len() == 2 && p[0] == section)
             .map(|(p, line, _)| {
                 let name = p[1].strip_prefix("- ").unwrap_or(&p[1]);
-                (crate::index::strip_nixpkgs(crate::config::entry_name(name)).to_string(), line, lines[line - 1].split(" //").next().unwrap_or_default().trim().to_string())
+                // (A folder by its path: what it lists is looked in.)
+                let name = if crate::build::Builder::is_recipe(name) { name } else { crate::config::entry_name(name) };
+                (crate::index::strip_nixpkgs(name).to_string(), line, lines[line - 1].split(" //").next().unwrap_or_default().trim().to_string())
             })
             .collect();
     }
@@ -244,7 +252,10 @@ fn walk(file: &Path, what: &str, shown: &dyn Fn(&Path) -> String, via: &mut Vec<
     seen.push(canon);
     let Ok(text) = std::fs::read_to_string(file) else { return };
     let name = shown(file);
-    let at = |line: usize, text: String| Line { file: name.clone(), line, text };
+    let at = |line: usize, said: String| {
+        let on = crate::lang::on_at(&text, line);
+        Line { file: name.clone(), line, text: said, elsewhere: on.as_ref().is_some_and(|(_, holds)| !holds), on: on.map(|(on, _)| on) }
+    };
     let dir = file.parent().unwrap_or(Path::new("."));
     let mut nearest_first = via.clone();
     nearest_first.reverse();
@@ -252,7 +263,8 @@ fn walk(file: &Path, what: &str, shown: &dyn Fn(&Path) -> String, via: &mut Vec<
         let rel = what.strip_prefix("~/");
         if crate::lang::is(&text) {
             let lines: Vec<&str> = text.lines().collect();
-            for (path, line, _) in crate::lang::places(&text).unwrap_or_default() {
+            let theirs = crate::lang::places_elsewhere(&text).into_iter().map(|(_, p, l)| (p, l));
+            for (path, line) in crate::lang::places(&text).unwrap_or_default().into_iter().map(|(p, l, _)| (p, l)).chain(theirs) {
                 let Some(k) = path.last().filter(|_| path.len() > 1) else { continue };
                 if k == what || rel.is_some_and(|r| k == r || k.strip_prefix("~/") == Some(r)) {
                     out.push(("file", at(line, lines[line - 1].split(" //").next().unwrap_or_default().trim().to_string()), nearest_first.clone()));
@@ -268,6 +280,18 @@ fn walk(file: &Path, what: &str, shown: &dyn Fn(&Path) -> String, via: &mut Vec<
             }
         }
     } else {
+        let lines: Vec<&str> = text.lines().collect();
+        // (What's for other computers is said too, and that it is.)
+        for (_, p, line) in crate::lang::places_elsewhere(&text) {
+            let [list, n] = p.as_slice() else { continue };
+            let n = n.strip_prefix("- ").unwrap_or(n);
+            let kind = match list.as_str() {
+                "packages" if names_it(crate::index::strip_nixpkgs(crate::config::entry_name(n)), what) => "package",
+                "services" if plain(n) == what || plain(n).strip_suffix(".service") == Some(what) => "service",
+                _ => continue,
+            };
+            out.push((kind, at(line, lines[line - 1].split(" //").next().unwrap_or_default().trim().to_string()), nearest_first.clone()));
+        }
         let packages = package_lines(&text);
         for (entry, line, t) in &packages {
             if names_it(entry, what) {
@@ -345,14 +369,14 @@ pub fn answer(file: &Path, profiles: Option<&Profiles>, what: &str, history: &'s
         let (own, shared) = crate::dotfiles::home_dirs(file);
         for dir in [Some(own), shared].into_iter().flatten() {
             if dir.join(rel).symlink_metadata().is_ok() {
-                out.push(Found { kind: "file", at: Some(Line { file: shown(&dir.join(rel)), line: 0, text: format!("{}/{rel}", crate::dotfiles::HOME) }), via: Vec::new(), change: None });
+                out.push(Found { kind: "file", at: Some(Line { file: shown(&dir.join(rel)), line: 0, text: format!("{}/{rel}", crate::dotfiles::HOME), on: None, elsewhere: false }), via: Vec::new(), change: None });
             }
         }
     }
     if let Some(rel) = what.strip_prefix("/etc/").filter(|_| history == "system") {
         let dir = file.parent().unwrap_or(Path::new("/")).join(crate::dotfiles::ETC);
         if dir.join(rel).symlink_metadata().is_ok() {
-            out.push(Found { kind: "file", at: Some(Line { file: shown(&dir.join(rel)), line: 0, text: format!("{}/{rel}", crate::dotfiles::ETC) }), via: Vec::new(), change: None });
+            out.push(Found { kind: "file", at: Some(Line { file: shown(&dir.join(rel)), line: 0, text: format!("{}/{rel}", crate::dotfiles::ETC), on: None, elsewhere: false }), via: Vec::new(), change: None });
         }
     }
     let Some(profiles) = profiles else { return out };
@@ -367,7 +391,7 @@ pub fn answer(file: &Path, profiles: Option<&Profiles>, what: &str, history: &'s
         let change = added_in(profiles, what, kind).map(|(generation, m)| ChangeAt { generation, created: m.created, history, by: m.by });
         let Some(change) = change else { continue };
         let mut any = false;
-        for f in out.iter_mut().filter(|f| f.kind == kind) {
+        for f in out.iter_mut().filter(|f| f.kind == kind && !f.at.as_ref().is_some_and(|a| a.elsewhere)) {
             f.change = Some(change.clone());
             any = true;
         }
@@ -384,6 +408,9 @@ fn said(f: &Found, now: u64) -> String {
     if let Some(at) = &f.at {
         let place = if at.line == 0 { at.file.clone() } else { format!("{}:{}", at.file, at.line) };
         s += &format!("  {}  {}\n", p.bold(&place), at.text);
+        if let Some(on) = &at.on {
+            s += &format!("    {}\n", p.dim(&format!("in {on}{}", if at.elsewhere { ", which isn't for this computer" } else { "" })));
+        }
         if at.line == 0 {
             s += &format!("    {}\n", p.dim("each file in home/ is linked to the same path"));
         }
@@ -460,12 +487,26 @@ mod tests {
     }
 
     #[test]
+    fn what_is_for_another_computer_is_said() {
+        let d = tmp("on");
+        let (here, there) = if crate::index::MAC { ("macos", "linux") } else { ("linux", "macos") };
+        let f = d.join("user.nami");
+        write(&f, &format!("from nixpkgs import {{\n\tjq\n\tfd\n}}\n\nuser ada {{\n\ton {here} {{\n\t\tpackages {{\n\t\t\tjq\n\t\t}}\n\t}}\n\ton {there} {{\n\t\tpackages {{\n\t\t\tfd\n\t\t}}\n\t}}\n}}\n"));
+        for (name, line, on, elsewhere) in [("jq", 9, here, false), ("fd", 14, there, true)] {
+            let l = lines_in(&f, name, &shown(&f));
+            assert_eq!(l.len(), 1, "{l:?}");
+            assert_eq!(l[0].1, Line { file: "user.nami".into(), line, text: name.into(), on: Some(format!("on {on}")), elsewhere });
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn a_package_by_its_line() {
         let d = tmp("plain");
         let f = d.join("user.nami");
         write(&f, "# mine\npackages:\n  - htop\n  - ripgrep  # for search\n  - nodejs: 22\n  - nixpkgs:jq\nenv:\n  RIPGREP_CONFIG_PATH: x\n");
         let l = lines_in(&f, "ripgrep", &shown(&f));
-        assert_eq!(l, [("package", Line { file: "user.nami".into(), line: 4, text: "- ripgrep".into() }, vec![])]);
+        assert_eq!(l, [("package", Line { file: "user.nami".into(), line: 4, text: "- ripgrep".into(), on: None, elsewhere: false }, vec![])]);
         assert_eq!(lines_in(&f, "nodejs", &shown(&f))[0].1.line, 5);
         assert_eq!(lines_in(&f, "nodejs@22", &shown(&f))[0].1.line, 5);
         assert_eq!(lines_in(&f, "jq", &shown(&f))[0].1.line, 6);
@@ -500,16 +541,35 @@ mod tests {
         write(&d.join("work.nami"), "packages:\n  - ripgrep\n  - ./packages/dev\n");
         let l = lines_in(&f, "ripgrep", &shown(&f));
         assert_eq!(l.len(), 2, "{l:#?}");
-        assert_eq!(l[0].1, Line { file: "packages/tools/package.nami".into(), line: 3, text: "- ripgrep".into() });
+        assert_eq!(l[0].1, Line { file: "packages/tools/package.nami".into(), line: 3, text: "- ripgrep".into(), on: None, elsewhere: false });
         assert_eq!(l[0].2, [
-            Line { file: "packages/dev/package.nami".into(), line: 2, text: "- ./../tools".into() },
-            Line { file: "user.nami".into(), line: 3, text: "- ./packages/dev".into() },
+            Line { file: "packages/dev/package.nami".into(), line: 2, text: "- ./../tools".into(), on: None, elsewhere: false },
+            Line { file: "user.nami".into(), line: 3, text: "- ./packages/dev".into(), on: None, elsewhere: false },
         ]);
-        assert_eq!(l[1].1, Line { file: "work.nami".into(), line: 2, text: "- ripgrep".into() });
-        assert_eq!(l[1].2, [Line { file: "user.nami".into(), line: 4, text: "- ./work.nami".into() }]);
+        assert_eq!(l[1].1, Line { file: "work.nami".into(), line: 2, text: "- ripgrep".into(), on: None, elsewhere: false });
+        assert_eq!(l[1].2, [Line { file: "user.nami".into(), line: 4, text: "- ./work.nami".into(), on: None, elsewhere: false }]);
         // A folder is the package of its name.
         let dev = lines_in(&f, "dev", &shown(&f));
         assert_eq!((dev[0].1.line, dev[0].1.file.as_str()), (3, "user.nami"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The same in nami's language: a folder by its import, a set by its path.
+    #[test]
+    fn nested_package_folders_in_the_language() {
+        let d = tmp("nested-lang");
+        let f = d.join("user.nami");
+        write(&f, "from nixpkgs import htop\nfrom ./packages import dev\n\nuser ada {\n\tpackages {\n\t\thtop\n\t\tdev\n\t\t./work.nami\n\t}\n}\n");
+        write(&d.join("packages/dev/package.nami"), "from nixpkgs import jq\nfrom .. import tools\n\npackage dev {\n\tpackages {\n\t\tjq\n\t\ttools\n\t}\n}\n");
+        write(&d.join("packages/tools/package.nami"), "from nixpkgs import ripgrep\n\npackage tools {\n\tpackages {\n\t\tripgrep\n\t}\n}\n");
+        write(&d.join("work.nami"), "from nixpkgs import ripgrep\n\nsetup work {\n\tpackages {\n\t\tripgrep\n\t}\n}\n");
+        let found = |w: &str| lines_in(&f, w, &shown(&f)).into_iter().map(|(_, l, via)| (format!("{}:{} {}", l.file, l.line, l.text), via.into_iter().map(|v| format!("{}:{} {}", v.file, v.line, v.text)).collect::<Vec<_>>())).collect::<Vec<_>>();
+        assert_eq!(found("jq"), [("packages/dev/package.nami:6 jq".to_string(), vec!["user.nami:7 dev".to_string()])]);
+        assert_eq!(found("ripgrep"), [
+            ("packages/tools/package.nami:5 ripgrep".to_string(), vec!["packages/dev/package.nami:7 tools".to_string(), "user.nami:7 dev".to_string()]),
+            ("work.nami:5 ripgrep".to_string(), vec!["user.nami:8 ./work.nami".to_string()]),
+        ]);
+        assert_eq!(found("dev")[0].0, "user.nami:7 dev");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
