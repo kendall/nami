@@ -154,8 +154,26 @@ fn diag(line: usize, severity: Severity, message: impl Into<String>, hint: Optio
     Diagnostic { line, column: 0, severity, message: message.into(), hint }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FILE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn file_lines_are_looked_up_only_for_diagnostics() {
+    let text = "system {\n files {\n  /etc/good \"ok\"\n  /bad \"oops\"\n }\n}\n";
+    FILE_LOOKUPS.set(0);
+    let diagnostics = check(text, SYSTEM_FILE, Path::new("."), None);
+    assert!(diagnostics.iter().any(|d| d.line == 4 && d.message.contains("/bad")), "{diagnostics:?}");
+    assert_eq!(FILE_LOOKUPS.get(), 1);
+}
+
 /// The 1-based line of the first whole-word `needle` at or after the `section` key; 0 if none.
 pub(crate) fn find_line(text: &str, section: Option<&str>, needle: &str) -> usize {
+    #[cfg(test)]
+    if section == Some("files") {
+        FILE_LOOKUPS.set(FILE_LOOKUPS.get() + 1);
+    }
     find_nth_line(text, section, needle, 0)
 }
 
@@ -607,13 +625,14 @@ fn check_file_in(text: &str, name: &str, base: &Path, index: Option<&Index>) -> 
             out.push(diag(find_line(text, None, "files"), Severity::Error, "files: keys must be paths", None));
             continue;
         };
-        let line = find_line(text, Some("files"), path);
+        // Finding a line reparses the document. Only pay for it on errors.
+        let line = || find_line(text, Some("files"), path);
         let secret = crate::secrets::contains(value);
         // On namiOS a file in /run is written at boot, like one with a secret.
         let path = match if secret || path.starts_with("/run/") { crate::etc::check_secret_path(path) } else { crate::etc::check_path(path) } {
             Ok(p) => p,
             Err(e) => {
-                out.push(diag(line, Severity::Error, e.to_string(), None));
+                out.push(diag(line(), Severity::Error, e.to_string(), None));
                 continue;
             }
         };
@@ -621,28 +640,28 @@ fn check_file_in(text: &str, name: &str, base: &Path, index: Option<&Index>) -> 
             anyhow::ensure!(secret || o == (None, None), "owner: and group: are for files with a secret in them (the rest belong to root)");
             Ok(())
         }) {
-            out.push(diag(line, Severity::Error, format!("files.{path}: {e}"), None));
+            out.push(diag(line(), Severity::Error, format!("files.{path}: {e}"), None));
             continue;
         }
         if let Err(e) = crate::etc::on_change_of(value) {
-            out.push(diag(line, Severity::Error, format!("files.{path}: {e}"), None));
+            out.push(diag(line(), Severity::Error, format!("files.{path}: {e}"), None));
         }
         let rel = path.trim_start_matches("/etc/");
         match crate::etc::unwrap_options(value) {
-            Err(e) => out.push(diag(line, Severity::Error, format!("files.{path}: {e}"), None)),
-            Ok((Value::String(_), _)) if home::settings_only(rel) => out.push(diag(line, Severity::Error, format!("files.{path}: written as text"), Some(home::as_settings_hint(&path)))),
+            Err(e) => out.push(diag(line(), Severity::Error, format!("files.{path}: {e}"), None)),
+            Ok((Value::String(_), _)) if home::settings_only(rel) => out.push(diag(line(), Severity::Error, format!("files.{path}: written as text"), Some(home::as_settings_hint(&path)))),
             Ok((Value::String(_), _)) => {}
             Ok((Value::Mapping(m), _)) if m.contains_key("source") => {
                 if let Some(src) = m["source"].as_str().filter(|s| !base.join(s).exists()) {
-                    out.push(diag(line, Severity::Error, format!("files.{path}: {src} doesn't exist"), None));
+                    out.push(diag(line(), Severity::Error, format!("files.{path}: {src} doesn't exist"), None));
                 }
             }
             Ok((ref content @ (Value::Mapping(_) | Value::Sequence(_)), _)) => {
                 if let Err(e) = home::render(rel, content) {
-                    out.push(diag(line, Severity::Error, format!("files.{path}: {e}"), None));
+                    out.push(diag(line(), Severity::Error, format!("files.{path}: {e}"), None));
                 }
             }
-            Ok((other, _)) => out.push(diag(line, Severity::Error, format!("files.{path}: text, settings or source, not {}", show_value(&other)), None)),
+            Ok((other, _)) => out.push(diag(line(), Severity::Error, format!("files.{path}: text, settings or source, not {}", show_value(&other)), None)),
         }
     }
 
