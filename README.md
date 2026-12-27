@@ -14,7 +14,33 @@
   <a href="CHANGELOG.md">What's new</a>
 </p>
 
-**nami is a declarative package manager for Linux and macOS.** Packages, dotfiles, environment and services are declared in `user.nami`, written in the [nami language](docs/guide/language.md). `nami apply` resolves the file against the package sources, installs into an isolated store and switches to the new generation atomically. Any generation can be restored.
+**nami is a declarative package manager for Linux and macOS.** A file lists what the computer has:
+
+`~/.config/nami/user.nami`:
+
+```hcl
+from nixpkgs import {
+  ripgrep
+  nodejs
+}
+from aur import google-chrome
+
+user ada {
+  packages {
+    ripgrep
+    nodejs 22
+    google-chrome
+  }
+  aliases {
+    ll "ls -l"
+  }
+  environment {
+    EDITOR "nvim"
+  }
+}
+```
+
+Packages, dotfiles, environment and services are declared in `user.nami`, written in the [nami language](docs/guide/language.md). `nami apply` resolves the file against the package sources, installs into an isolated store and switches to the new generation atomically. Any generation can be restored.
 
 - **Platforms:** Ubuntu, Fedora, Debian, Mint, Arch and other distributions, alongside apt or dnf. macOS 14 and later.
 - **Sources:** nixpkgs (150,000 packages, with version constraints), Flathub, the AUR, PyPI, npm, crates.io, Go, RubyGems, NuGet, Hackage, LuaRocks, GitHub releases and local files. On macOS, also Homebrew casks and formulae, and the App Store.
@@ -62,31 +88,7 @@ Tools it replaces:
 
 <img src="docs/readme/flow.png" width="100%" alt="Configuration: ~/.config/nami/user.nami lists firefox, nodejs 22 and ripgrep. nami apply installs them in /nix, separate from apt and dnf. Generations 1 to 3; nami undo rolls back from 3 to 2.">
 
-`~/.config/nami/user.nami`:
-
-```hcl
-from nixpkgs import {
-  ripgrep
-  nodejs
-}
-from aur import google-chrome
-
-user ada {
-  packages {
-    ripgrep
-    nodejs 22
-    google-chrome
-  }
-  aliases {
-    ll "ls -l"
-  }
-  environment {
-    EDITOR "nvim"
-  }
-}
-```
-
-An import binds each package name to its source. `packages` lists what to install. `nami install` writes both.
+In `user.nami`, an import binds each package name to its source, and `packages` lists what to install. `nami install` writes both.
 
 | Command | Description |
 |---|---|
