@@ -387,8 +387,13 @@ impl<'a> Profiles<'a> {
             None => current.as_ref().map(|m| Extras { services: m.services.clone(), etc: m.etc.clone() }).unwrap_or_default(),
         };
         match &current {
-            Some(m) if m.packages == packages && m.caches == caches && m.home == home && m.services == services && m.etc == etc
-                && !self.files_need_repair(m) => {
+            Some(m) if m.packages == packages && m.caches == caches && m.home == home && m.services == services && m.etc == etc => {
+                // What was changed outside nami is put back, without a generation: it would be
+                // the same as this one.
+                if self.files_need_repair(m) || self.services_need_repair(m) {
+                    self.activate_services_and_files(m)?;
+                    crate::tell::set_repaired();
+                }
                 // Even so: a Mac app removed from Applications by hand comes back.
                 self.sync_mac_apps(m);
                 return Ok(None);
@@ -675,6 +680,14 @@ impl<'a> Profiles<'a> {
 
     fn files_need_repair(&self, m: &Manifest) -> bool {
         self.system && m.etc.is_some() && !crate::etc::changes(self.store.root(), &self.store.var_dir(), m.etc.as_ref()).is_empty()
+    }
+
+    // Use the same checks as --plan before skipping activation.
+    fn services_need_repair(&self, m: &Manifest) -> bool {
+        let Some(units) = &m.services else { return false };
+        self.services_target().is_some_and(|target| {
+            !crate::services::Activation::new(target, Path::new(""), Some(units), &[]).plan.is_empty()
+        })
     }
 
     /// Units that go away stop first, while their files are still there, then the
@@ -1344,7 +1357,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "original");
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, mode);
         if name == "edit" {
-            assert_eq!(fs::read_to_string(path.with_extension("conf.nami-backup")).unwrap(), "edited");
+            assert_eq!(fs::read_to_string(path.with_extension("conf.nami-backup-1")).unwrap(), "edited");
         }
         assert_eq!(apply(), None);
         crate::store::remove_tree(&root).unwrap();
